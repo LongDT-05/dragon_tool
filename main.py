@@ -17,9 +17,12 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
-from typing import Any, Dict, List, Optional
+from typing import Tuple, Any, Dict, List, Optional
 
 import customtkinter as ctk
+import cv2
+import numpy as np
+from PIL import Image
 
 try:
     import keyboard
@@ -274,12 +277,12 @@ class DaoRongStudioV10(ctk.CTk):
         nav_pill = ctk.CTkFrame(topbar, corner_radius=10, fg_color=C["bg"], border_width=1, border_color=C["border"])
         nav_pill.pack(side="left", padx=8, pady=9)
         for key, label in [
-            ("dashboard", "Điều Khiển"),
-            ("dragons", "Luật Rồng (AI)"),
-            ("settings", "Cài Đặt"),
+            ("dashboard", "🎮 Điều Khiển"),
+            ("dragons", "🧠 Luật Rồng (AI)"),
+            ("settings", "⚙️ Cài Đặt"),
         ]:
             b = ctk.CTkButton(
-                nav_pill, text=label, width=108, height=30, corner_radius=8,
+                nav_pill, text=label, width=124, height=30, corner_radius=8,
                 fg_color="transparent", hover_color=C["card2"], text_color=C["sub"],
                 font=ctk.CTkFont("Segoe UI", 12, "bold"),
                 command=lambda k=key: self._show_page(k),
@@ -292,7 +295,7 @@ class DaoRongStudioV10(ctk.CTk):
         right_tools.pack(side="right", padx=14)
 
         self.btn_check_update = ctk.CTkButton(
-            right_tools, text="Cập nhật", width=74, height=30, corner_radius=8,
+            right_tools, text="⬇ Cập nhật", width=90, height=30, corner_radius=8,
             fg_color=C["card2"], hover_color=C["primary"], text_color=C["text"],
             font=ctk.CTkFont("Segoe UI", 11, "bold"),
             command=lambda: self._check_update_async(silent=False),
@@ -300,13 +303,13 @@ class DaoRongStudioV10(ctk.CTk):
         self.btn_check_update.pack(side="right", padx=(6, 0))
 
         ctk.CTkButton(
-            right_tools, text="Mini-HUD", width=76, height=30, corner_radius=8,
+            right_tools, text="📌 Mini-HUD", width=92, height=30, corner_radius=8,
             fg_color=C["card2"], hover_color=C["border"], text_color=C["accent"],
             font=ctk.CTkFont("Segoe UI", 11, "bold"), command=self._toggle_mini_hud,
         ).pack(side="right", padx=(6, 0))
 
         ctk.CTkButton(
-            right_tools, text="Kiểm tra", width=72, height=30, corner_radius=8,
+            right_tools, text="🩺 Kiểm tra", width=88, height=30, corner_radius=8,
             fg_color=C["card2"], hover_color=C["border"], text_color=C["green"],
             font=ctk.CTkFont("Segoe UI", 11, "bold"), command=self._run_preflight_ui,
         ).pack(side="right", padx=(6, 0))
@@ -471,12 +474,25 @@ class DaoRongStudioV10(ctk.CTk):
         r2 = ctk.CTkFrame(cfg_card, fg_color="transparent")
         r2.pack(fill="x", padx=12, pady=4)
         ctk.CTkLabel(r2, text="Bố/Mẹ:", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["sub"]).pack(side="left", padx=(0, 6))
+        self._thumb_refs: Dict[str, Any] = {}
+        self.lbl_thumb_p1 = ctk.CTkLabel(r2, text="", width=34, height=34, corner_radius=6, fg_color=C["console"])
+        self.lbl_thumb_p1.pack(side="left", padx=(0, 4))
         self.var_p1 = tk.StringVar(value=self.config_data.get("selected_parent_1", "") or "(Chưa có mẫu)")
-        self.combo_p1 = ctk.CTkOptionMenu(r2, variable=self.var_p1, values=["(Chưa có mẫu)"], width=165, height=28, corner_radius=7, fg_color=C["console"], button_color=C["card2"], font=ctk.CTkFont("Segoe UI", 11))
+        self.combo_p1 = ctk.CTkOptionMenu(
+            r2, variable=self.var_p1, values=["(Chưa có mẫu)"], width=152, height=28, corner_radius=7,
+            fg_color=C["console"], button_color=C["card2"], font=ctk.CTkFont("Segoe UI", 11),
+            command=lambda _v: self._refresh_parent_thumbs(),
+        )
         self.combo_p1.pack(side="left", padx=(0, 6))
 
+        self.lbl_thumb_p2 = ctk.CTkLabel(r2, text="", width=34, height=34, corner_radius=6, fg_color=C["console"])
+        self.lbl_thumb_p2.pack(side="left", padx=(0, 4))
         self.var_p2 = tk.StringVar(value=self.config_data.get("selected_parent_2", "") or "(Chưa có mẫu)")
-        self.combo_p2 = ctk.CTkOptionMenu(r2, variable=self.var_p2, values=["(Chưa có mẫu)"], width=165, height=28, corner_radius=7, fg_color=C["console"], button_color=C["card2"], font=ctk.CTkFont("Segoe UI", 11))
+        self.combo_p2 = ctk.CTkOptionMenu(
+            r2, variable=self.var_p2, values=["(Chưa có mẫu)"], width=152, height=28, corner_radius=7,
+            fg_color=C["console"], button_color=C["card2"], font=ctk.CTkFont("Segoe UI", 11),
+            command=lambda _v: self._refresh_parent_thumbs(),
+        )
         self.combo_p2.pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
@@ -588,6 +604,22 @@ class DaoRongStudioV10(ctk.CTk):
             command=self._apply_ai_natural_rule,
         ).pack(side="right")
 
+        preset_bar = ctk.CTkFrame(ai_card, fg_color="transparent")
+        preset_bar.pack(fill="x", padx=12, pady=(0, 8))
+        ctk.CTkLabel(preset_bar, text="Mẫu nhanh:", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["sub"]).pack(side="left", padx=(0, 6))
+        for p_lbl, p_txt in [
+            ("✨ Săn Cực hiếm ≥23★", "chúc phúc cực hiếm >= 23 sao, cất hiếm, cất cực hiếm, bán phổ biến, bán nguyên liệu"),
+            ("🛡️ Giữ Hiếm & Cực hiếm", "cất hiếm, cất cực hiếm, bán phổ biến, bán nguyên liệu"),
+            ("💰 Bán hết (Cày lượt)", "bán toàn bộ rồng"),
+            ("🧪 Cày Bụi (Cất hết)", "cất toàn bộ rồng"),
+        ]:
+            ctk.CTkButton(
+                preset_bar, text=p_lbl, height=24, corner_radius=6,
+                fg_color=C["card2"], hover_color=C["primary"], text_color=C["text"],
+                font=ctk.CTkFont("Segoe UI", 10, "bold"),
+                command=lambda t=p_txt: self._apply_preset_rule(t),
+            ).pack(side="left", padx=(0, 6))
+
         # Chia 2 cột đều 50/50
         split = ctk.CTkFrame(page, fg_color="transparent")
         split.pack(fill="both", expand=True)
@@ -631,7 +663,7 @@ class DaoRongStudioV10(ctk.CTk):
         rs = ctk.CTkFrame(add_bar, fg_color="transparent")
         rs.pack(fill="x", padx=8, pady=(0, 6))
         self.var_star_op = tk.StringVar(value="Mọi sao")
-        ctk.CTkSegmentedButton(rs, values=["Mọi sao", ">= sao", "= sao"], variable=self.var_star_op, width=160, height=26, corner_radius=6).pack(side="left", padx=(0, 6))
+        ctk.CTkSegmentedButton(rs, values=["Mọi sao", ">= sao", "<= sao", "= sao"], variable=self.var_star_op, width=210, height=26, corner_radius=6).pack(side="left", padx=(0, 6))
         self.var_star_num = tk.StringVar(value="23")
         ctk.CTkEntry(rs, textvariable=self.var_star_num, width=44, height=26, corner_radius=6, fg_color=C["console"]).pack(side="left", padx=(0, 6))
         ctk.CTkButton(rs, text="+ Thêm luật", height=26, corner_radius=6, fg_color=C["green"], hover_color=C["green_hv"], text_color="#052E16", font=ctk.CTkFont("Segoe UI", 11, "bold"), command=self._add_selected_catalog_dragons).pack(side="left", fill="x", expand=True)
@@ -982,6 +1014,14 @@ class DaoRongStudioV10(ctk.CTk):
             btn_ind = ctk.CTkButton(row, text="▶", width=30, height=22, corner_radius=5, fg_color=C["green"], text_color="#052E16", font=ctk.CTkFont("Segoe UI", 10, "bold"), command=lambda s=dev.serial: self._toggle_single_adb_bot(s))
             btn_ind.pack(side="right", padx=(4, 6), pady=3)
             self.adb_device_btns[dev.serial] = btn_ind
+            ov = self.config_data.get("adb_device_overrides", {}).get(dev.serial, {})
+            has_ov = bool(isinstance(ov, dict) and any(ov.get(k) for k in ("selected_parent_1", "selected_parent_2", "bot_mode")))
+            ctk.CTkButton(
+                row, text="⚙ Riêng" if has_ov else "⚙", width=62 if has_ov else 28, height=22, corner_radius=5,
+                fg_color=C["purple"] if has_ov else C["card2"], hover_color=C["primary"],
+                text_color="#FFFFFF" if has_ov else C["sub"], font=ctk.CTkFont("Segoe UI", 10, "bold"),
+                command=lambda s=dev.serial, lb=dev.label: self._open_adb_device_config(s, lb),
+            ).pack(side="right", padx=(2, 2), pady=3)
             st = ctk.CTkLabel(row, text="Sẵn sàng", font=ctk.CTkFont("Segoe UI", 10), text_color=C["green"])
             st.pack(side="right", padx=4)
             self.adb_device_status_lbls[dev.serial] = st
@@ -1174,6 +1214,7 @@ class DaoRongStudioV10(ctk.CTk):
             def on_done_adb(saved_p: Path) -> None:
                 if not saved_p or not Path(saved_p).is_file():
                     return
+                self._warn_template_quality(Path(saved_p), safe)
                 self.config_data["dragon_reference_window_size"] = [aw, ah]
                 self.config_data["dragon_capture_source"] = "adb"
                 self.config_data.setdefault("parent_template_meta", {})[out_path.name] = {
@@ -1280,7 +1321,147 @@ class DaoRongStudioV10(ctk.CTk):
         self.var_p2.set("(Chưa có mẫu)")
         self.append_log("Đã đặt lại cặp rồng bố mẹ.")
 
+    def _apply_preset_rule(self, rule_text: str) -> None:
+        self.var_ai_rule.set(rule_text)
+        self._apply_ai_natural_rule()
+
+    def _refresh_parent_thumbs(self) -> None:
+        """Cập nhật ảnh thu nhỏ 34x34 px cho 2 rồng bố mẹ đang chọn (< 0.1 MB RAM)."""
+        if not hasattr(self, "lbl_thumb_p1") or not hasattr(self, "lbl_thumb_p2"):
+            return
+        for key, var, lbl in (("p1", self.var_p1, self.lbl_thumb_p1), ("p2", self.var_p2, self.lbl_thumb_p2)):
+            fname = var.get().strip()
+            p = TEMPLATES_DIR / "parents" / fname if fname and not fname.startswith("(") else None
+            if p is not None and p.is_file():
+                try:
+                    with Image.open(p) as im:
+                        im_rgb = im.convert("RGB")
+                        im_rgb.thumbnail((32, 32))
+                        cimg = ctk.CTkImage(light_image=im_rgb, dark_image=im_rgb, size=(32, 32))
+                    self._thumb_refs[key] = cimg
+                    lbl.configure(image=cimg, text="")
+                    continue
+                except Exception:
+                    pass
+            self._thumb_refs.pop(key, None)
+            lbl.configure(image=None, text="🐉", text_color=C["sub"])
+
+    def _warn_template_quality(self, img_path: Path, label_name: str) -> None:
+        """Kiểm tra nhanh kích thước & độ tương phản của ảnh mẫu vừa chụp để nhắc người mới kịp thời."""
+        try:
+            data = np.fromfile(str(img_path), dtype=np.uint8)
+            img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            if img is None or img.size == 0:
+                return
+            h, w = img.shape[:2]
+            std_v = float(img.std())
+            warns = []
+            if w < 26 or h < 26:
+                warns.append(f"Khung chụp hơi nhỏ ({w}×{h} px), dễ nhận diện trượt.")
+            elif w > 340 or h > 280:
+                warns.append(f"Khung chụp hơi rộng ({w}×{h} px), nên khoanh gọn đúng thẻ rồng.")
+            if std_v < 10.0:
+                warns.append("Ảnh gần như một màu/trống — có thể đã khoanh lệch ra vùng nền.")
+            if warns:
+                msg = "\n".join(f"• {x}" for x in warns)
+                self.append_log(f"⚠️ [KIỂM TRA ẢNH MẪU '{label_name}'] {' '.join(warns)}")
+                messagebox.showwarning("Gợi ý chụp ảnh chuẩn hơn", f"Ảnh mẫu '{label_name}' có lưu ý nhỏ:\n\n{msg}\n\nBạn vẫn có thể dùng thử hoặc bấm '+ Chụp mẫu' chụp lại gọn hơn.", parent=self)
+        except Exception:
+            pass
+
+    def _open_adb_device_config(self, serial: str, label: str) -> None:
+        """Mở hộp thoại cấu hình cặp bố mẹ & chế độ riêng cho từng giả lập ADB."""
+        self._save_all_settings(silent=True)
+        win = ctk.CTkToplevel(self)
+        win.title(f"Cấu hình riêng • {serial}")
+        win.geometry("430x270")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        win.configure(fg_color=C["bg"])
+
+        ctk.CTkLabel(win, text=f"⚙ Cấu hình riêng cho {label}", font=ctk.CTkFont("Segoe UI", 13, "bold"), text_color=C["accent"]).pack(anchor="w", padx=16, pady=(14, 10))
+
+        ov = dict(self.config_data.get("adb_device_overrides", {}).get(serial, {}) or {})
+        p_files = sorted(p.name for p in (TEMPLATES_DIR / "parents").glob("*.png")) if (TEMPLATES_DIR / "parents").is_dir() else []
+        p_choices = ["(Dùng theo mặc định)"] + p_files
+        m_choices = ["(Dùng theo mặc định)", "Lai + Hóa Bụi", "Chỉ Auto Lai"]
+        cur_m = self._mode_to_vn.get(ov.get("bot_mode", ""), "(Dùng theo mặc định)")
+
+        v_mode = tk.StringVar(value=cur_m)
+        v_p1 = tk.StringVar(value=ov.get("selected_parent_1") or "(Dùng theo mặc định)")
+        v_p2 = tk.StringVar(value=ov.get("selected_parent_2") or "(Dùng theo mặc định)")
+
+        frm = ctk.CTkFrame(win, corner_radius=10, fg_color=C["card"], border_width=1, border_color=C["border"])
+        frm.pack(fill="x", padx=16, pady=(0, 12))
+        for row_i, (txt, var, vals) in enumerate([
+            ("Chế độ chạy:", v_mode, m_choices),
+            ("Rồng bố 1:", v_p1, p_choices),
+            ("Rồng mẹ 2:", v_p2, p_choices),
+        ]):
+            ctk.CTkLabel(frm, text=txt, font=ctk.CTkFont("Segoe UI", 11, "bold")).grid(row=row_i, column=0, sticky="w", padx=12, pady=7)
+            ctk.CTkOptionMenu(frm, variable=var, values=vals, width=240, height=28, fg_color=C["console"], button_color=C["card2"]).grid(row=row_i, column=1, sticky="w", padx=(0, 12), pady=7)
+
+        def _save_ov() -> None:
+            new_ov: Dict[str, Any] = {}
+            if v_mode.get() in self._mode_from_vn:
+                new_ov["bot_mode"] = self._mode_from_vn[v_mode.get()]
+            if v_p1.get() in p_files:
+                new_ov["selected_parent_1"] = v_p1.get()
+            if v_p2.get() in p_files:
+                new_ov["selected_parent_2"] = v_p2.get()
+            ov_all = self.config_data.setdefault("adb_device_overrides", {})
+            if new_ov:
+                ov_all[serial] = new_ov
+            else:
+                ov_all.pop(serial, None)
+            save_config(self.config_data)
+            win.destroy()
+            self._scan_adb_devices()
+
+        def _reset_ov() -> None:
+            self.config_data.setdefault("adb_device_overrides", {}).pop(serial, None)
+            save_config(self.config_data)
+            win.destroy()
+            self._scan_adb_devices()
+
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(fill="x", padx=16, pady=(0, 12))
+        ctk.CTkButton(btns, text="Dùng mặc định", width=115, height=32, fg_color=C["card2"], command=_reset_ov).pack(side="left")
+        ctk.CTkButton(btns, text="Lưu cấu hình riêng", width=155, height=32, fg_color=C["green"], text_color="#052E16", font=ctk.CTkFont("Segoe UI", 11, "bold"), command=_save_ov).pack(side="right")
+
+    def _get_device_effective_config(self, serial: str) -> Dict[str, Any]:
+        cfg = dict(self.config_data)
+        ov = self.config_data.get("adb_device_overrides", {}).get(serial, {})
+        if isinstance(ov, dict):
+            for k in ("bot_mode", "selected_parent_1", "selected_parent_2"):
+                if ov.get(k):
+                    cfg[k] = ov[k]
+        return cfg
+
+    def _check_config_conflicts_before_start(self, cfg: Dict[str, Any]) -> bool:
+        """Cảnh báo mâu thuẫn cấu hình trước khi chạy (vd: Hóa Bụi Cực hiếm không giới hạn sao khi có luật Chúc phúc)."""
+        warns: List[str] = []
+        mode = cfg.get("bot_mode", "breed_and_dust")
+        if mode == "breed_and_dust":
+            d_rars = set(cfg.get("dust_rarities", ["Nguyên Liệu"]))
+            only_sess = bool(cfg.get("dust_only_session_bred", True))
+            by_r = cfg.get("dust_max_star_by_rarity", {}) if isinstance(cfg.get("dust_max_star_by_rarity"), dict) else {}
+            g_max = int(cfg.get("dust_max_star", 0) or 0)
+            bless_rules = cfg.get("dragon_text_rules", {}).get("bless", []) or []
+            if "Cực hiếm" in d_rars and not only_sess:
+                eff_epic_max = int(by_r.get("Cực hiếm") or g_max or 0)
+                if eff_epic_max == 0 and bless_rules:
+                    warns.append("• Bạn đang tick Hóa Bụi [Cực hiếm] với mức sao = 0 (tất cả) và tắt Sổ Tay, trong khi có luật Chúc phúc — có thể hóa bụi nhầm rồng vừa Chúc phúc! (Nên đặt 'Cực hiếm: 20' hoặc '23' trong Cài Đặt).")
+        if not warns:
+            return True
+        return messagebox.askyesno(
+            "Cảnh báo cấu hình an toàn",
+            "Phát hiện cài đặt có thể gây hóa bụi nhầm:\n\n" + "\n".join(warns) + "\n\nBạn vẫn muốn tiếp tục chạy chứ?",
+            parent=self,
+        )
+
     def _run_preflight_ui(self) -> None:
+        """Trợ lý Chẩn Đoán & Thiết Lập Nhanh 3 Bước cho người mới."""
         self._save_all_settings(silent=True)
         ctrl = self.config_data.get("control_mode", "windows")
         serial = next((s for s, v in self.adb_device_vars.items() if v.get()), "") if ctrl == "adb" else ""
@@ -1289,12 +1470,51 @@ class DaoRongStudioV10(ctk.CTk):
             adb=self.adb_ctrl if ctrl == "adb" else None, adb_serial=serial,
             shared_text_matcher=self.shared_text_matcher, shared_name_cache=self.shared_name_cache,
             shared_calibrator=self.shared_calibrator, shared_pair_stats=self.shared_pair_stats,
-                shared_yolo=self.shared_yolo,
+            shared_yolo=self.shared_yolo,
         )
         checks = tmp.run_preflight_check()
-        body = "\n".join(f"{'✅' if ok else '❌'} {t}: {d}" for ok, t, d in checks)
-        hdr = "Mọi thứ đã SẴN SÀNG!" if all(ok for ok, _, _ in checks) else "Cần bổ sung mục đánh dấu đỏ:"
-        messagebox.showinfo("Kiểm Tra Nhanh", f"{hdr}\n\n{body}", parent=self)
+
+        # Thêm kiểm tra an toàn Hóa Bụi
+        d_rars = set(self.config_data.get("dust_rarities", ["Nguyên Liệu"]))
+        by_r = self.config_data.get("dust_max_star_by_rarity", {}) if isinstance(self.config_data.get("dust_max_star_by_rarity"), dict) else {}
+        g_max = int(self.config_data.get("dust_max_star", 0) or 0)
+        epic_safe = ("Cực hiếm" not in d_rars) or bool(self.config_data.get("dust_only_session_bred", True)) or int(by_r.get("Cực hiếm") or g_max or 0) > 0
+        checks.append((
+            epic_safe,
+            "Khiên bảo vệ Hóa Bụi",
+            "An toàn (đã giới hạn sao / bật Sổ Tay)" if epic_safe else "Đang bật Hóa Bụi Cực hiếm = 0 sao (nên đặt giới hạn sao <= 23)",
+        ))
+
+        win = ctk.CTkToplevel(self)
+        win.title("🩺 Chẩn Đoán & Thiết Lập Nhanh")
+        win.geometry("540x360")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        win.configure(fg_color=C["bg"])
+
+        all_ok = all(ok for ok, _, _ in checks)
+        ctk.CTkLabel(
+            win,
+            text="✅ Mọi thứ đã SẴN SÀNG chạy!" if all_ok else "⚠️ Cần hoàn tất các mục đánh dấu đỏ bên dưới:",
+            font=ctk.CTkFont("Segoe UI", 13, "bold"),
+            text_color=C["green"] if all_ok else C["amber"],
+        ).pack(anchor="w", padx=16, pady=(14, 8))
+
+        box = ctk.CTkFrame(win, corner_radius=10, fg_color=C["card"], border_width=1, border_color=C["border"])
+        box.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+        for ok, title, desc in checks:
+            r = ctk.CTkFrame(box, fg_color="transparent")
+            r.pack(fill="x", padx=12, pady=5)
+            ctk.CTkLabel(r, text="✅" if ok else "❌", width=22, font=ctk.CTkFont("Segoe UI", 12)).pack(side="left")
+            ctk.CTkLabel(r, text=f"{title}:", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["text"]).pack(side="left", padx=(2, 6))
+            ctk.CTkLabel(r, text=desc, font=ctk.CTkFont("Segoe UI", 11), text_color=C["green"] if ok else C["amber"]).pack(side="left")
+
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=16, pady=(0, 12))
+        ctk.CTkButton(bar, text="🔍 Quét ADB", width=96, height=30, fg_color=C["primary"], command=lambda: (self._scan_adb_devices(), win.destroy())).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(bar, text="🧠 Mở Luật Rồng", width=118, height=30, fg_color=C["card2"], command=lambda: (self._show_page("dragons"), win.destroy())).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(bar, text="⚙️ Mở Cài Đặt", width=106, height=30, fg_color=C["card2"], command=lambda: (self._show_page("settings"), win.destroy())).pack(side="left")
+        ctk.CTkButton(bar, text="Đóng", width=76, height=30, fg_color=C["green"], text_color="#052E16", font=ctk.CTkFont("Segoe UI", 11, "bold"), command=win.destroy).pack(side="right")
 
     # ------------------------------------------------------------------
     # PROFILE, MINI-HUD, THỐNG KÊ, DỌN AI & LƯU CÀI ĐẶT
@@ -1381,6 +1601,7 @@ class DaoRongStudioV10(ctk.CTk):
         if self.var_p2.get() not in parent_files or (len(parent_files) > 1 and self.var_p2.get() == self.var_p1.get()):
             other = [f for f in parent_files if f != self.var_p1.get()]
             self.var_p2.set(other[0] if other else (parent_files[0] if parent_files else "(Chưa có mẫu)"))
+        self._refresh_parent_thumbs()
 
     def _save_all_settings(self, silent: bool = False) -> bool:
         try:
@@ -1495,9 +1716,11 @@ class DaoRongStudioV10(ctk.CTk):
                     btn.configure(text="▶", fg_color=C["green"], text_color="#052E16")
             return
         self._save_all_settings(silent=True)
-        acc_cfg = dict(self.config_data)
+        acc_cfg = self._get_device_effective_config(serial)
         if not acc_cfg.get("selected_parent_1") or not acc_cfg.get("selected_parent_2"):
-            messagebox.showwarning("Thiếu rồng bố mẹ", "Bạn chưa chọn đủ 2 rồng bố mẹ!")
+            messagebox.showwarning("Thiếu rồng bố mẹ", f"Thiết bị {serial} chưa chọn đủ 2 rồng bố mẹ!")
+            return
+        if not self._check_config_conflicts_before_start(acc_cfg):
             return
         lbl = f"ADB {serial}"
         bot = DaoRongBot(
@@ -1522,18 +1745,22 @@ class DaoRongStudioV10(ctk.CTk):
             if not sels:
                 messagebox.showwarning("Chưa chọn thiết bị ADB", "Hãy bấm 'Quét ADB' và tick ít nhất 1 giả lập!")
                 return
-            acc_cfg_base = dict(self.config_data)
-            ap1 = acc_cfg_base.get("selected_parent_1", "")
-            ap2 = acc_cfg_base.get("selected_parent_2", "")
-            if not ap1 or not ap2:
-                messagebox.showwarning("Thiếu rồng bố mẹ", "Bạn chưa chọn đủ 2 rồng bố mẹ!")
-                return
-            if ap1 == ap2:
-                messagebox.showwarning("Trùng cặp rồng bố mẹ", "Đang chọn trùng 2 rồng bố mẹ!")
-                return
+            acc_configs_run: List[Tuple[str, Dict[str, Any]]] = []
+            for serial in sels:
+                acc_cfg = self._get_device_effective_config(serial)
+                ap1 = acc_cfg.get("selected_parent_1", "")
+                ap2 = acc_cfg.get("selected_parent_2", "")
+                if not ap1 or not ap2:
+                    messagebox.showwarning("Thiếu rồng bố mẹ", f"Thiết bị {serial} chưa chọn đủ 2 rồng bố mẹ!")
+                    return
+                if ap1 == ap2:
+                    messagebox.showwarning("Trùng cặp rồng bố mẹ", f"Thiết bị {serial} đang chọn trùng 2 rồng bố mẹ!")
+                    return
+                if not self._check_config_conflicts_before_start(acc_cfg):
+                    return
+                acc_configs_run.append((serial, acc_cfg))
             self.multi_bots.clear()
-            for idx, serial in enumerate(sels, 1):
-                acc_cfg = dict(acc_cfg_base)
+            for idx, (serial, acc_cfg) in enumerate(acc_configs_run, 1):
                 lbl = f"Acc #{idx} ({serial})"
                 bot = DaoRongBot(
                     BASE_DIR, acc_cfg,
@@ -1557,6 +1784,8 @@ class DaoRongStudioV10(ctk.CTk):
             return
         if p1 == p2:
             messagebox.showwarning("Trùng cặp rồng bố mẹ", "Rồng bố/mẹ 1 và Rồng bố/mẹ 2 đang chọn giống hệt nhau!\nHãy chọn 2 con khác nhau ở 2 ô Bố/Mẹ.")
+            return
+        if not self._check_config_conflicts_before_start(self.config_data):
             return
         self.bot = DaoRongBot(
             BASE_DIR, self.config_data, self.append_log, self.update_stats,
