@@ -1251,6 +1251,40 @@ class DaoRongBot:
             self.log(f"[CẢNH BÁO] Chưa thấy {label} ({pp.stem}) (max={best_seen[label]:.2f} / {thr:.2f}).")
         return False
 
+    def _is_start_breed_button_lit(self, scr: np.ndarray, rect: WindowRect, bx: int, by: int, bw: int = 110, bh: int = 40) -> bool:
+        """Kiểm tra nút 'Lai Rồng' có thật sự SÁNG VÀNG không (TM_CCOEFF_NORMED vẫn khớp nút bị tối do lag!).
+        Nút sáng: V_mean ~108, tỷ lệ pixel sáng (V>150) ~0.30. Nút tối do lag: V_mean ~73, tỷ lệ V>150 = 0.00."""
+        if scr is None or scr.size == 0:
+            return True
+        lx, ly = bx - rect.left, by - rect.top
+        hw, hh = max(30, bw // 2), max(14, bh // 2)
+        x1, y1 = max(0, lx - hw), max(0, ly - hh)
+        x2, y2 = min(scr.shape[1], lx + hw), min(scr.shape[0], ly + hh)
+        patch = scr[y1:y2, x1:x2]
+        if patch.size == 0:
+            return True
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        v_mean = float(hsv[:, :, 2].mean())
+        bright_frac = float((hsv[:, :, 2] > 150).mean())
+        return (v_mean >= 88.0) and (bright_frac >= 0.06)
+
+    def _close_breed_dialog_for_lag(self) -> None:
+        """Đóng bảng Lai Rồng (bấm X) để vào lại khi game lag làm nút Lai không sáng hoặc kẹt chờ kết quả."""
+        closed = False
+        for close_name in ("btn_close_breed.png", "btn_close_popup.png"):
+            rc = self._click_ui(close_name, timeout=1.2, retries=1, post_delay=0.45 * self._spd)
+            if rc and rc.found:
+                closed = True
+                break
+        if not closed:
+            scr_c, cur_r = self.vision.capture_window()
+            rx = self._find_any_close_x(scr_c, cur_r)
+            if rx.found:
+                self.input.click(rx.x, rx.y, post_delay=0.45 * self._spd, stop_check=self.should_stop)
+            else:
+                cx, cy = cur_r.rel_to_abs(0.745, 0.275)
+                self.input.click(cx, cy, post_delay=0.45 * self._spd, stop_check=self.should_stop)
+
     def _step_select_parents(self) -> BotState:
         self._set_state(BotState.SELECT_PARENTS)
         self._breed_counted_for_cycle = False
@@ -1283,26 +1317,20 @@ class DaoRongBot:
             if not res.found:
                 res = self.vision.find_template(sb_path, threshold=self._conf("button", 0.76))
             if res.found:
+                sb_scr, sb_rect = self.vision.capture_window()
+                if not self._is_start_breed_button_lit(sb_scr, sb_rect, res.x, res.y, res.w or 110, res.h or 40):
+                    self.log("⚠️ [LAG GAME] Nút 'Lai Rồng' bị tối (chưa sáng vàng) -> Tắt bảng Lai và vào lai lại!")
+                    self._close_breed_dialog_for_lag()
+                    return BotState.OPEN_BREED
                 try:
-                    cur_r_sb = self.vision.get_window_rect()
-                    if cur_r_sb is not None:
-                        self.calibrator.record(self._mode_key, "btn_start_breed.png", *cur_r_sb.abs_to_rel(res.x, res.y))
+                    self.calibrator.record(self._mode_key, "btn_start_breed.png", *sb_rect.abs_to_rel(res.x, res.y))
                 except Exception:
                     pass
                 self.log_tech(f"[LAI RỒNG] Click 'Lai Rồng' ({res.x}, {res.y}).")
                 self.input.click(res.x, res.y, post_delay=0.10, stop_check=self.should_stop)
             else:
-                self.log("⚠️ [LAG GAME] Nút 'Lai Rồng' không sáng -> Tắt bảng Lai và vào lai lại!")
-                closed = False
-                for close_name in ("btn_close_breed.png", "btn_close_popup.png"):
-                    rc = self._click_ui(close_name, timeout=1.2, retries=1, post_delay=0.45 * self._spd)
-                    if rc and rc.found:
-                        closed = True
-                        break
-                if not closed:
-                    _, cur_r = self.vision.capture_window()
-                    cx, cy = cur_r.rel_to_abs(0.745, 0.275)
-                    self.input.click(cx, cy, post_delay=0.45 * self._spd, stop_check=self.should_stop)
+                self.log("⚠️ [LAG GAME] Không thấy nút 'Lai Rồng' sáng -> Tắt bảng Lai và vào lai lại!")
+                self._close_breed_dialog_for_lag()
                 return BotState.OPEN_BREED
 
         self._consecutive_failures = 0
@@ -1432,7 +1460,8 @@ class DaoRongBot:
 
             time.sleep(0.10 if self.vision.is_adb_mode else 0.035)
 
-        self.log("[PHỤC HỒI] Chờ kết quả quá lâu -> Kiểm tra lại nút 'Lai Rồng' hoặc trạng thái bảng.")
+        self.log("[PHỤC HỒI] Chờ kết quả quá lâu -> Đóng bảng Lai (nếu đang kẹt) và mở lại!")
+        self._close_breed_dialog_for_lag()
         self.stats.recoveries += 1
         self.on_stats(self.stats)
         return BotState.OPEN_BREED
