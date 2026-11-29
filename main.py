@@ -798,6 +798,20 @@ class DaoRongStudioV10(ctk.CTk):
             v = tk.BooleanVar(value=(r_lbl in saved_dr))
             self.var_dust_rars[r_lbl] = v
             ctk.CTkCheckBox(r_dr, text=r_lbl, variable=v, width=90, font=ctk.CTkFont("Segoe UI", 11)).pack(side="left", padx=(0, 6))
+
+        r_by = ctk.CTkFrame(c1, fg_color="transparent")
+        r_by.pack(fill="x", padx=12, pady=(0, 8))
+        ctk.CTkLabel(r_by, text="Sao riêng từng loại:", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["sub"]).pack(side="left", padx=(0, 8))
+        saved_by_r = self.config_data.get("dust_max_star_by_rarity", {})
+        if not isinstance(saved_by_r, dict):
+            saved_by_r = {}
+        self.var_dust_star_by_rar: Dict[str, tk.StringVar] = {}
+        for r_lbl in ("Phổ biến", "Nguyên Liệu", "Hiếm", "Cực hiếm"):
+            val_r = saved_by_r.get(r_lbl, "")
+            sv_r = tk.StringVar(value=str(val_r) if val_r else "")
+            self.var_dust_star_by_rar[r_lbl] = sv_r
+            ctk.CTkLabel(r_by, text=f"{r_lbl}:", font=ctk.CTkFont("Segoe UI", 11), text_color=C["text"]).pack(side="left", padx=(0, 3))
+            ctk.CTkEntry(r_by, textvariable=sv_r, width=42, height=24, fg_color=C["card"], placeholder_text="-").pack(side="left", padx=(0, 8))
         r_led = ctk.CTkFrame(c1, fg_color="transparent")
         r_led.pack(fill="x", padx=12, pady=(0, 10))
         ctk.CTkSwitch(r_led, text="Sổ Tay Rồng Vừa Lai: CHỈ hóa bụi đúng những con vừa lai ra trong phiên (né 100% rồng cũ có sẵn!)", variable=self.var_dust_only_session, font=ctk.CTkFont("Segoe UI", 11, "bold")).pack(side="left")
@@ -1390,6 +1404,12 @@ class DaoRongStudioV10(ctk.CTk):
         self.config_data["speed_preset"] = self._spd_from_vn.get(self.var_speed_vn.get(), "fast")
         self.config_data["island_hops"] = hops_val
         self.config_data["dust_max_star"] = dust_max_val
+        by_rar_out: Dict[str, int] = {}
+        for r_lbl, sv_r in getattr(self, "var_dust_star_by_rar", {}).items():
+            raw_s = sv_r.get().strip()
+            if raw_s.isdigit() and int(raw_s) > 0:
+                by_rar_out[r_lbl] = int(raw_s)
+        self.config_data["dust_max_star_by_rarity"] = by_rar_out
         self.config_data["dust_rarities"] = [k for k, v in self.var_dust_rars.items() if v.get()] or ["Nguyên Liệu"]
         self.config_data["dust_only_session_bred"] = bool(self.var_dust_only_session.get())
         self.config_data["watchdog_seconds"] = wd_sec_val

@@ -177,6 +177,7 @@ class DaoRongBot:
         self._pair_stats_recorded_for_cycle = False
         self._drop_recorded_for_cycle = False
         self._keep_retry_count = 0
+        self._dusted_for_low_materials = False
         self._consecutive_failures = 0
         self.ocr_dict = OcrAdaptiveDictionary(self.base_dir / "ocr_learned_map.json")
         self.rare_saver = RareMomentSaver(self.base_dir / "lich_su_rong_quy")
@@ -588,8 +589,6 @@ class DaoRongBot:
                 return
             rx = self._find_any_close_x(screen, rect)
             if rx.found:
-                if self.config.get('collect_ai_dataset', False):
-                    self.dataset_collector.save_sample(screen, 'stray_popup')
                 diag = self._diagnose_stray_popup(screen, rect)
                 if diag == "out_of_gold":
                     return
@@ -1319,6 +1318,23 @@ class DaoRongBot:
             if res.found:
                 sb_scr, sb_rect = self.vision.capture_window()
                 if not self._is_start_breed_button_lit(sb_scr, sb_rect, res.x, res.y, res.w or 110, res.h or 40):
+                    # Chỉ đọc ô 'Cần: Đang có / Cần' khi nút Lai bị tối (0ms lúc nút sáng bình thường!)
+                    can_roi = [0.24, 0.555, 0.42, 0.630] if self.vision.is_adb_mode else [0.22, 0.575, 0.41, 0.655]
+                    mat_ratio = self._read_resource_ratio(sb_scr, sb_rect, can_roi)
+                    if mat_ratio is not None:
+                        have_mat, need_mat = mat_ratio
+                        if need_mat > 0 and have_mat < need_mat:
+                            if not self.is_breed_only and not self._dusted_for_low_materials:
+                                self._dusted_for_low_materials = True
+                                self.log(f"⚠️ [HẾT NGUYÊN LIỆU LAI] Đang có {have_mat} / Cần {need_mat} -> Tự chuyển sang Hóa Bụi kiếm thêm nguyên liệu!")
+                                return BotState.EXIT_BREED_TO_DUST
+                            self.log(f"🛑 [HẾT NGUYÊN LIỆU LAI] Đang có {have_mat} / Cần {need_mat} (không đủ để lai tiếp) -> Tự dừng an toàn!")
+                            self.notifier.send_async(
+                                f"🛑 [{self.account_label}] Đã hết nguyên liệu lai ({have_mat}/{need_mat})! Bot đã tự dừng an toàn.",
+                                sb_scr,
+                            )
+                            self.stop()
+                            return BotState.OPEN_BREED
                     self.log("⚠️ [LAG GAME] Nút 'Lai Rồng' bị tối (chưa sáng vàng) -> Tắt bảng Lai và vào lai lại!")
                     self._close_breed_dialog_for_lag()
                     return BotState.OPEN_BREED
@@ -1452,6 +1468,7 @@ class DaoRongBot:
                 self._cached_result_frame = (screen, rect)
                 if not self._breed_counted_for_cycle:
                     self.stats.breeds += 1
+                    self._dusted_for_low_materials = False
                     self._breed_counted_for_cycle = True
                     self.on_stats(self.stats)
                     if self.stats.breeds % 20 == 0:
@@ -1618,8 +1635,6 @@ class DaoRongBot:
                     self.ocr_dict.learn(ocr_raw, tm.identified_name)
                 if tm.identified_name and tm.score >= 0.88 and name_crop is not None and name_crop.size > 0:
                     self.name_cache.learn(name_crop, res_key, tm.identified_name, tm.identified_rarity, tm.stars)
-                if self.config.get("collect_ai_dataset", False) and tm.score < 0.85:
-                    self.dataset_collector.save_sample(screen, "low_ocr")
                 if tm.found:
                     action = tm.category
                     act_vn = {"bless": "Chúc phúc & Cất", "keep": "Cất túi", "sell": "Bán ngay"}[action]
@@ -1691,10 +1706,13 @@ class DaoRongBot:
                     action = "keep"
                     cached_k2 = self._cached_result_btns.get("btn_keep.png")
                     if cached_k2 is not None:
-                        self.input.click(cached_k2[0], cached_k2[1], post_delay=0.16 * self._spd, stop_check=self.should_stop)
+                        self.input.click(cached_k2[0], cached_k2[1], post_delay=0.12 * self._spd, stop_check=self.should_stop)
+                        keep_succeeded = True
                     else:
-                        self._click_ui("btn_keep.png", timeout=3.0, post_delay=0.16 * self._spd)
-                    self.stats.kept += 1
+                        res_k2_fb = self._click_ui("btn_keep.png", timeout=3.0, post_delay=0.12 * self._spd)
+                        keep_succeeded = bool(res_k2_fb and res_k2_fb.found)
+                    if keep_succeeded:
+                        self.stats.kept += 1
         if action == "bless":
             cached_b = self._cached_result_btns.get("btn_bless.png")
             clicked_b = False
@@ -1731,7 +1749,8 @@ class DaoRongBot:
         id_name, id_rarity, id_stars = getattr(self, "_last_identified", ("", "", None))
         if keep_succeeded and id_rarity:
             enabled_dr = set(self.config.get("dust_rarities", ["Nguyên Liệu"]))
-            max_st = int(self.config.get("dust_max_star", 0) or 0)
+            raw_by_r = self.config.get("dust_max_star_by_rarity", {})
+            max_st = int((raw_by_r.get(id_rarity) if isinstance(raw_by_r, dict) else 0) or self.config.get("dust_max_star", 0) or 0)
             if id_rarity in enabled_dr and (id_stars is None or max_st == 0 or id_stars <= max_st):
                 lkey = (id_rarity, int(id_stars) if id_stars is not None else -1)
                 self._session_dust_ledger[lkey] = self._session_dust_ledger.get(lkey, 0) + 1
@@ -2120,6 +2139,16 @@ class DaoRongBot:
         hold_end = float(self._drag_cfg("drag_hold_end", 0.12))
         settle = self._timing("scroll_settle_delay", 0.50)
         dust_max_star = int(self.config.get("dust_max_star", 0) or 0)
+        raw_by_rar = self.config.get("dust_max_star_by_rarity", {})
+        dust_max_by_rar: Dict[str, int] = {}
+        if isinstance(raw_by_rar, dict):
+            for rk, rv in raw_by_rar.items():
+                try:
+                    iv = int(rv or 0)
+                    if iv > 0:
+                        dust_max_by_rar[str(rk)] = iv
+                except Exception:
+                    pass
         only_session = bool(self.config.get("dust_only_session_bred", True))
         use_ledger = only_session and (str(self.config.get("bot_mode", "breed_and_dust")) != "dust_only")
         if use_ledger:
@@ -2201,14 +2230,15 @@ class DaoRongBot:
                     continue
 
                 c_star = None
-                if use_ledger or dust_max_star > 0:
+                eff_max_star = dust_max_by_rar.get(cand.name, dust_max_star)
+                if use_ledger or eff_max_star > 0:
                     c_star = self._read_card_star(screen, rect, cand.x, cand.y, cand.w, cand.h)
                     if c_star is None:
                         self.log(f"🛡️ [HÓA BỤI - AN TOÀN] Không đọc rõ số sao của thẻ [{cand.name}] -> Bỏ qua an toàn!")
                         skipped_pts.append((cand.x, cand.y))
                         continue
-                    if dust_max_star > 0 and c_star > dust_max_star:
-                        self.log(f"🛡️ [HÓA BỤI] Chừa lại rồng [{cand.name}] {c_star}★ (> mức tối đa {dust_max_star}★).")
+                    if eff_max_star > 0 and c_star > eff_max_star:
+                        self.log(f"🛡️ [HÓA BỤI] Chừa lại rồng [{cand.name}] {c_star}★ (> mức tối đa {eff_max_star}★).")
                         _remember_safe_slot(screen, rect, cand.x, cand.y)
                         skipped_pts.append((cand.x, cand.y))
                         continue
@@ -2425,6 +2455,9 @@ class DaoRongBot:
         self.stats.cycles += 1
         self.on_stats(self.stats)
         self.log(f"=== HOÀN THÀNH VÒNG LẶP #{self.stats.cycles} - QUAY LẠI LAI RỒNG ===")
+        self.notifier.send_async(
+            f"📊 [{self.account_label}] Xong vòng #{self.stats.cycles}: Lai {self.stats.breeds} | Cất {self.stats.kept} | Bán {self.stats.sold} | Chúc phúc {self.stats.blessed} | Hóa bụi {self.stats.dusted}."
+        )
         return BotState.OPEN_BREED
 
     def _check_human_break(self) -> None:
