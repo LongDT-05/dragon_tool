@@ -1353,6 +1353,20 @@ class DaoRongBot:
 
         return best_name_img, best_baby_img, ranked[:3]
 
+    def _get_result_name_roi(self) -> List[float]:
+        """Tự bù viền trên (~36px) & thanh bên phải (~36px) của giả lập khi chạy chế độ Cửa sổ Windows."""
+        base = self._drag_cfg("result_name_roi", [0.57, 0.285, 0.78, 0.348])
+        if self.vision.is_adb_mode:
+            return [float(x) for x in base]
+        # Nếu là vùng mặc định của ADB -> tự dịch xuống & sang trái khớp đúng vị trí chữ tím trên cửa sổ LDPlayer Windows
+        rx1, ry1, rx2, ry2 = [float(x) for x in base]
+        return [
+            max(0.0, rx1 - 0.018),
+            min(0.95, ry1 + 0.025),
+            min(1.0, rx2 - 0.012),
+            min(1.0, ry2 + 0.038),
+        ]
+
     def _step_wait_breed_result(self) -> BotState:
         self._set_state(BotState.WAIT_BREED_RESULT)
         timeout = self._timing("breed_wait_timeout", 45.0)
@@ -1363,7 +1377,7 @@ class DaoRongBot:
         btns_band_roi = self._drag_cfg("result_buttons_roi", [0.16, 0.42, 0.64, 0.72])
 
         self._pre_identified = None
-        name_roi = self._drag_cfg("result_name_roi", [0.57, 0.285, 0.78, 0.348])
+        name_roi = self._get_result_name_roi()
         text_rules = self.config.get("dragon_text_rules", {})
         has_rules = any(bool(text_rules.get(k)) for k in ("bless", "keep", "sell"))
 
@@ -1442,7 +1456,7 @@ class DaoRongBot:
 
         action = None
         self._last_identified = ("", "", None)
-        name_roi = self._drag_cfg("result_name_roi", [0.57, 0.285, 0.78, 0.348])
+        name_roi = self._get_result_name_roi()
         res_key = f"{self._mode_key}_{rect.width}x{rect.height}"
         text_rules = self.config.get("dragon_text_rules", {})
         has_rules = any(bool(text_rules.get(k)) for k in ("bless", "keep", "sell"))
