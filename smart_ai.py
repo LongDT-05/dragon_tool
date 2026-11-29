@@ -301,7 +301,8 @@ class PersistentNameCache:
         rarity: str,
         stars: Optional[int],
     ) -> None:
-        if not self._has_text_signal(name_crop) or not canon_name:
+        # Không lưu mẫu thiếu sao (None) hoặc sao đọc hụt (< 3★) để tránh làm nhiễu luật Chúc phúc / Bán
+        if not self._has_text_signal(name_crop) or not canon_name or stars is None or int(stars) < 3:
             return
         safe_id = re.sub(r"[^a-z0-9_]+", "_", normalize_vn(canon_name)).strip("_")
         star_tag = str(stars) if stars is not None else "any"

@@ -1487,14 +1487,25 @@ class DaoRongBot:
                 sw_cut = max(12, int(nc_now.shape[1] * 0.60))
                 if float(cv2.matchTemplate(nc_pre[:, sw_cut:], nc_now[:, sw_cut:], cv2.TM_CCOEFF_NORMED)[0, 0]) < 0.96:
                     star_ok = False
+        def _dragon_has_sensitive_star_rule(cname: str) -> bool:
+            cn_norm = normalize_vn(cname or "")
+            if not cn_norm:
+                return False
+            for r_cat in ("bless", "sell"):
+                for r_str in text_rules.get(r_cat, []) or []:
+                    if r_cat == "bless" or any(ch.isdigit() for ch in str(r_str)):
+                        if cn_norm in normalize_vn(str(r_str)):
+                            return True
+            return False
+
             need_star_verify = any(
                 any(ch.isdigit() for ch in str(r))
                 for r in (text_rules.get("bless", ""), text_rules.get("keep", ""), text_rules.get("sell", ""))
             )
-            # Chỉ gọi lại OCR xác minh sao khi hành động là Bán/Chúc phúc hoặc độ khớp chưa đạt >= 0.93
-            # (với Cất túi đã khớp pixel >= 0.93 cả vùng tên lẫn vùng sao -> Cất ngay 0ms, giảm 3-4s/lượt!)
-            must_ocr_g1 = need_star_verify and (pre_act in ("sell", "bless") or c_sc < 0.93)
-            if star_ok and c_stars is not None and must_ocr_g1:
+            is_sensitive_g1 = _dragon_has_sensitive_star_rule(c_name)
+            # Luôn chạy OCR xác minh sao với rồng nằm trong luật Chúc phúc / Bán theo sao (kể cả khi mẫu cũ thiếu sao!)
+            must_ocr_g1 = (need_star_verify and (pre_act in ("sell", "bless") or c_sc < 0.93)) or is_sensitive_g1
+            if star_ok and must_ocr_g1 and (c_stars is not None or is_sensitive_g1):
                 if not self.text_matcher.is_available:
                     star_ok = False
                 else:
@@ -1528,9 +1539,10 @@ class DaoRongBot:
                     any(ch.isdigit() for ch in str(r))
                     for r in (text_rules.get("bless", ""), text_rules.get("keep", ""), text_rules.get("sell", ""))
                 )
-                must_ocr_g2 = need_star_verify2 and (not tm_mem.found or tm_mem.category in ("sell", "bless") or c_sc < 0.93)
+                is_sensitive_g2 = _dragon_has_sensitive_star_rule(c_name)
+                must_ocr_g2 = (need_star_verify2 and (not tm_mem.found or tm_mem.category in ("sell", "bless") or c_sc < 0.93)) or is_sensitive_g2
                 star_verified = True
-                if c_stars is not None and must_ocr_g2:
+                if must_ocr_g2 and (c_stars is not None or is_sensitive_g2):
                     if not self.text_matcher.is_available:
                         star_verified = False
                         self.log_tech(f"[AI CACHE] Từ chối mẫu nhớ {c_stars}★ vì OCR không khả dụng để xác minh sao!")
@@ -2265,16 +2277,16 @@ class DaoRongBot:
                     if self.should_stop():
                         break
                     res_cf = self._click_ui(
-                        "btn_dust_confirm.png", timeout=2.2, retries=1, post_delay=0.22 * self._spd
+                        "btn_dust_confirm.png", timeout=1.3, retries=1, post_delay=0.22 * self._spd
                     )
                     if not (res_cf and res_cf.found) and cached_dust_btn is not None and not self.should_stop():
-                        # Nếu bấm theo tọa độ lưu chưa bật bảng xác nhận -> xóa cache và tìm lại nút Hóa Bụi chuẩn!
+                        # Nếu bấm theo tọa độ lưu chưa bật bảng xác nhận -> kiểm tra nhanh nút Hóa Bụi còn sáng không rồi mới thử lại!
                         cached_dust_btn = None
-                        res_dust2 = self._click_ui("btn_dust.png", timeout=2.2, retries=1, post_delay=0.24 * self._spd)
+                        res_dust2 = self._click_ui("btn_dust.png", timeout=1.1, retries=1, post_delay=0.22 * self._spd)
                         if res_dust2 and res_dust2.found:
                             cached_dust_btn = (res_dust2.x, res_dust2.y)
                             res_cf = self._click_ui(
-                                "btn_dust_confirm.png", timeout=2.2, retries=1, post_delay=0.22 * self._spd
+                                "btn_dust_confirm.png", timeout=1.1, retries=1, post_delay=0.22 * self._spd
                             )
                     if res_cf and res_cf.found and not self.should_stop():
                         dust_fail_count = 0
@@ -2293,6 +2305,7 @@ class DaoRongBot:
                         self.log(f"[HÓA BỤI] Xong [{chosen.name}{f' {chosen_star}★' if chosen_star else ''}] (tổng: {self.stats.dusted}{rem_s}).")
                     else:
                         self.log("[HÓA BỤI] Không hiện bảng Xác nhận (rồng có thể đang khóa) -> Đánh dấu bỏ qua thẻ này.")
+                        _remember_safe_slot(screen, rect, chosen.x, chosen.y)
                         skipped_pts.append((chosen.x, chosen.y))
                 continue
 

@@ -1655,14 +1655,24 @@ class DaoRongStudioV10(ctk.CTk):
 
     def _poll_emulator_status(self) -> None:
         try:
-            rect = VisionEngine(self.config_data.get("window_title_keyword", "AUTO")).get_target_window()
-            if rect.found_window:
-                self.lbl_ld_status.configure(text=f"● {(rect.title or 'Giả lập')[:14]} ({rect.width}×{rect.height})", text_color=C["green"])
+            if self.config_data.get("control_mode", "windows") == "adb":
+                cnt = sum(1 for v in self.adb_device_vars.values() if v.get())
+                txt = f"● ADB sẵn sàng ({cnt} thiết bị)" if cnt > 0 else "● Chế độ ADB (chưa quét)"
+                self.lbl_ld_status.configure(text=txt, text_color=C["green"] if cnt > 0 else C["amber"])
             else:
-                self.lbl_ld_status.configure(text="● Chưa thấy giả lập", text_color=C["amber"])
+                kw = self.config_data.get("window_title_keyword", "AUTO")
+                sv = getattr(self, "_status_vision", None)
+                if sv is None or getattr(sv, "window_keyword", None) != kw:
+                    sv = VisionEngine(kw)
+                    self._status_vision = sv
+                rect = sv.get_target_window()
+                if rect.found_window:
+                    self.lbl_ld_status.configure(text=f"● {(rect.title or 'Giả lập')[:14]} ({rect.width}×{rect.height})", text_color=C["green"])
+                else:
+                    self.lbl_ld_status.configure(text="● Chưa thấy giả lập", text_color=C["amber"])
         except Exception:
             pass
-        self.after(3000, self._poll_emulator_status)
+        self.after(8000, self._poll_emulator_status)
 
     def _register_hotkeys(self) -> None:
         self.bind_all("<Control-Return>", lambda _e: self.on_toggle_start_stop())
