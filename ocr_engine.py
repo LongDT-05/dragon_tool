@@ -386,6 +386,10 @@ def parse_rule_string(rule_str: str) -> Tuple[str, str, Optional[int]]:
     if m_ge:
         name = s[: m_ge.start()].strip()
         return name, ">=", int(m_ge.group(1))
+    m_le = re.search(r"\(\s*<=\s*(\d{1,2})\s*sao\s*\)", s, re.IGNORECASE)
+    if m_le:
+        name = s[: m_le.start()].strip()
+        return name, "<=", int(m_le.group(1))
     m_eq = re.search(r"\(\s*=?\s*(\d{1,2})\s*sao\s*\)", s, re.IGNORECASE)
     if m_eq:
         name = s[: m_eq.start()].strip()
@@ -396,6 +400,8 @@ def parse_rule_string(rule_str: str) -> Tuple[str, str, Optional[int]]:
 def format_rule_string(name: str, star_op: str = "any", star_val: Optional[int] = None) -> str:
     if star_op == ">=" and star_val is not None:
         return f"{name} (>= {star_val} sao)"
+    if star_op == "<=" and star_val is not None:
+        return f"{name} (<= {star_val} sao)"
     if star_op == "=" and star_val is not None:
         return f"{name} ({star_val} sao)"
     return name
@@ -576,9 +582,12 @@ class DragonTextMatcher:
                     continue
                 r_name, star_op, star_val = parse_rule_string(rule)
 
-                # Kiểm tra điều kiện số sao (any / >= / =)
+                # Kiểm tra điều kiện số sao (any / >= / <= / =)
                 if star_op == ">=" and star_val is not None:
                     if ocr_stars is None or ocr_stars < star_val:
+                        continue
+                elif star_op == "<=" and star_val is not None:
+                    if ocr_stars is None or ocr_stars > star_val:
                         continue
                 elif star_op == "=" and star_val is not None:
                     if ocr_stars is None or ocr_stars != star_val:

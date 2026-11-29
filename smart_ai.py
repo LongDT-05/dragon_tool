@@ -69,11 +69,25 @@ class NaturalRuleParser:
     def _extract_star_condition(self, clause_raw: str) -> Tuple[str, Optional[int]]:
         raw_low = (clause_raw or "").lower()
         cn = normalize_vn(clause_raw)
-        has_ge = (">=" in raw_low) or any(k in cn for k in ("tu ", "tro len", "lon hon", "tren "))
-        m_any_num = re.search(r"(\d+)", raw_low if ">=" in raw_low else cn)
+        has_le = ("<=" in raw_low) or ("<" in raw_low and ">=" not in raw_low) or any(
+            k in cn for k in ("tro xuong", "nho hon", "duoi ", "toi da ")
+        )
+        m_le_num = re.search(r"(\d+)", raw_low if "<" in raw_low else cn)
+        if m_le_num and has_le:
+            val = int(m_le_num.group(1))
+            if ("duoi " in cn or "nho hon" in cn or ("<" in raw_low and "<=" not in raw_low)) and "tro xuong" not in cn and "<=" not in raw_low and "toi da" not in cn:
+                val -= 1
+            if 1 <= val <= 40:
+                return "<=", val
+            return "invalid", None
+
+        has_ge = (">=" in raw_low) or (">" in raw_low and "<=" not in raw_low) or any(
+            k in cn for k in ("tu ", "tro len", "lon hon", "tren ")
+        )
+        m_any_num = re.search(r"(\d+)", raw_low if ">" in raw_low else cn)
         if m_any_num and has_ge:
             val = int(m_any_num.group(1))
-            if ("tren " in cn or "lon hon" in cn) and "tro len" not in cn and ">=" not in raw_low and "tu " not in cn:
+            if ("tren " in cn or "lon hon" in cn or (">" in raw_low and ">=" not in raw_low)) and "tro len" not in cn and ">=" not in raw_low and "tu " not in cn:
                 val += 1
             if 1 <= val <= 40:
                 return ">=", val
