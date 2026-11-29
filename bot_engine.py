@@ -1269,20 +1269,13 @@ class DaoRongBot:
 
     def _close_breed_dialog_for_lag(self) -> None:
         """Đóng bảng Lai Rồng (bấm X) để vào lại khi game lag làm nút Lai không sáng hoặc kẹt chờ kết quả."""
-        closed = False
-        for close_name in ("btn_close_breed.png", "btn_close_popup.png"):
-            rc = self._click_ui(close_name, timeout=1.2, retries=1, post_delay=0.45 * self._spd)
-            if rc and rc.found:
-                closed = True
-                break
-        if not closed:
-            scr_c, cur_r = self.vision.capture_window()
-            rx = self._find_any_close_x(scr_c, cur_r)
-            if rx.found:
-                self.input.click(rx.x, rx.y, post_delay=0.45 * self._spd, stop_check=self.should_stop)
-            else:
-                cx, cy = cur_r.rel_to_abs(0.745, 0.275)
-                self.input.click(cx, cy, post_delay=0.45 * self._spd, stop_check=self.should_stop)
+        scr_c, cur_r = self.vision.capture_window()
+        rx = self._find_any_close_x(scr_c, cur_r)
+        if rx.found:
+            self.input.click(rx.x, rx.y, post_delay=0.45 * self._spd, stop_check=self.should_stop)
+        else:
+            cx, cy = cur_r.rel_to_abs(0.745, 0.275)
+            self.input.click(cx, cy, post_delay=0.45 * self._spd, stop_check=self.should_stop)
 
     def _step_select_parents(self) -> BotState:
         self._set_state(BotState.SELECT_PARENTS)
@@ -1425,9 +1418,15 @@ class DaoRongBot:
         text_rules = self.config.get("dragon_text_rules", {})
         has_rules = any(bool(text_rules.get(k)) for k in ("bless", "keep", "sell"))
 
-        # Nghỉ nhẹ 1.8s đầu trong lúc hiệu ứng vỡ trứng đang chạy để tránh spam ADB screencap gây lag giả lập
+        # Chờ nhanh 0.35s rồi chụp bắt ngay thông báo 'Cần trống 1 ô túi rồng để lai' (chỉ hiện ~1.5s rồi tắt!)
+        self.input.sleep_interruptible(0.35, self.should_stop)
+        if not self.should_stop():
+            bf_scr, bf_rect = self.vision.capture_window()
+            if self._check_bag_full(bf_scr, bf_rect):
+                return BotState.EXIT_BREED_TO_DUST
+        # Nếu túi chưa đầy -> nghỉ nhẹ 1.3s trong lúc hiệu ứng vỡ trứng đang chạy để tránh spam ADB screencap
         if self.vision.is_adb_mode:
-            self.input.sleep_interruptible(1.8, self.should_stop)
+            self.input.sleep_interruptible(1.3, self.should_stop)
 
         while time.monotonic() < deadline:
             if not self.wait_if_paused():
