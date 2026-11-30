@@ -2,7 +2,7 @@ name: Build & Release DaoRong_tool (Windows .exe)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'test-*' ]
     paths:
       - '*.py'
       - 'dragons_db.json'
@@ -10,6 +10,7 @@ on:
       - 'requirements.txt'
       - 'templates/ui/**'
       - 'models/**'
+      - '.github/workflows/build-release.yml'
   workflow_dispatch:
 
 permissions:
@@ -37,7 +38,7 @@ jobs:
         run: |
           python -m compileall -q .
           ruff check --select F821,F822,F823,E999 *.py
-          python -c "import actions, adb_controller, bot_engine, capture_tool, notifier, ocr_engine, smart_ai, updater, vision, yolo_vision; print('CORE MODULES OK v' + updater.CURRENT_VERSION)"
+          python -c "import actions, adb_controller, boss_engine, bot_engine, capture_tool, notifier, ocr_engine, smart_ai, updater, vision, yolo_vision; print('CORE MODULES OK v' + updater.CURRENT_VERSION)"
           python -c "import main; main.ensure_directories(); main.load_config(); print('MAIN STARTUP CHECK OK')"
 
       - name: Read version from updater.py
@@ -52,7 +53,7 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path build_obf) { Remove-Item -Recurse -Force build_obf }
-          pyarmor gen -O build_obf main.py bot_engine.py vision.py actions.py capture_tool.py ocr_engine.py updater.py adb_controller.py smart_ai.py notifier.py yolo_vision.py
+          pyarmor gen -O build_obf main.py boss_engine.py bot_engine.py vision.py actions.py capture_tool.py ocr_engine.py updater.py adb_controller.py smart_ai.py notifier.py yolo_vision.py
           if ($LASTEXITCODE -eq 0) {
             Copy-Item app_icon.ico build_obf\app_icon.ico -Force
             Push-Location build_obf
@@ -82,7 +83,16 @@ jobs:
           } | ConvertTo-Json -Depth 3
           [System.IO.File]::WriteAllText("$PWD\release\version.json", $json, [System.Text.UTF8Encoding]::new($false))
 
-      - name: Publish GitHub Release
+      - name: Upload Test Build Artifact (Private test-* branch only)
+        if: startsWith(github.ref, 'refs/heads/test-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: DaoRong_tool_v${{ steps.ver.outputs.version }}_TEST
+          path: release/DaoRong_tool_Update.zip
+          retention-days: 7
+
+      - name: Publish GitHub Release (Official main/master branch only)
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
