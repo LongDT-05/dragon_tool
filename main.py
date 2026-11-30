@@ -37,6 +37,7 @@ except ImportError:
 from adb_controller import AdbController
 from notifier import AlertNotifier
 from yolo_vision import YoloLevel2Vision
+from boss_engine import DAILY_BOSS_HOURS, default_boss_config
 from bot_engine import BotStats, DaoRongBot
 from capture_tool import capture_region_from_bgr, capture_region_overlay, pick_point_overlay, select_box_overlay
 from ocr_engine import DragonTextMatcher, format_rule_string, load_dragon_catalog, normalize_vn
@@ -138,7 +139,7 @@ def load_config() -> Dict[str, Any]:
     for k in ("bless", "keep", "sell"):
         if not isinstance(cfg["dragon_text_rules"].get(k), list):
             cfg["dragon_text_rules"][k] = []
-    for dict_k in ("drag", "timing", "timings", "auto_stop", "confidence"):
+    for dict_k in ("drag", "timing", "timings", "auto_stop", "auto_boss", "confidence"):
         if dict_k in cfg and not isinstance(cfg.get(dict_k), dict):
             cfg[dict_k] = {}
     cfg.setdefault("accuracy_mode", "Chuẩn")
@@ -151,6 +152,7 @@ def load_config() -> Dict[str, Any]:
     cfg.setdefault("save_rare_snapshots", True)
     cfg.setdefault("sound_alert", True)
     cfg.setdefault("verbose_log", False)
+    cfg.setdefault("auto_boss", default_boss_config())
     # Tự động nâng cấp thông số vuốt thanh rồng & khung quét cho người dùng nâng từ bản cũ (< v11.0)
     # mà vẫn giữ nguyên 100% luật rồng, cặp bố mẹ, ghim tọa độ và hồ sơ!
     try:
@@ -884,6 +886,49 @@ class DaoRongStudioV10(ctk.CTk):
         ctk.CTkLabel(as_r, text="Rồng Hiếm+:", text_color=C["sub"]).pack(side="left", padx=(0, 4))
         ctk.CTkEntry(as_r, textvariable=self.var_as_rare, width=60, fg_color=C["card"]).pack(side="left", padx=(0, 12))
         ctk.CTkCheckBox(as_r, text="Dừng ngay khi nổ Cực hiếm / Event", variable=self.var_as_epic, font=ctk.CTkFont("Segoe UI", 11)).pack(side="left")
+
+        # Auto Đánh Boss Hàng Ngày (v18.0)
+        c4 = ctk.CTkFrame(sc_b, corner_radius=10, fg_color=C["console"], border_width=1, border_color=C["border"])
+        c4.pack(fill="x", pady=(0, 8))
+        boss_cfg = dict(default_boss_config())
+        if isinstance(self.config_data.get("auto_boss"), dict):
+            boss_cfg.update(self.config_data.get("auto_boss", {}))
+        self.var_boss_enabled = tk.BooleanVar(value=bool(boss_cfg.get("enabled", False)))
+        self.var_boss_max_min = tk.StringVar(value=str(boss_cfg.get("max_duration_minutes", 20)))
+        self.var_boss_apprentice = tk.BooleanVar(value=bool(boss_cfg.get("summon_apprentice", True)))
+        self.var_boss_skills = tk.BooleanVar(value=bool(boss_cfg.get("use_skills", True)))
+        self.var_boss_buff_atk = tk.BooleanVar(value=bool(boss_cfg.get("buy_atk_buff", False)))
+        self.var_boss_buff_hp = tk.BooleanVar(value=bool(boss_cfg.get("buy_hp_buff", False)))
+        saved_boss_hours = set(int(h) for h in boss_cfg.get("hours", list(DAILY_BOSS_HOURS)) if str(h).isdigit())
+        self.var_boss_hours: Dict[int, tk.BooleanVar] = {}
+
+        bh = ctk.CTkFrame(c4, fg_color="transparent")
+        bh.pack(fill="x", padx=12, pady=(8, 4))
+        ctk.CTkLabel(bh, text="⚔ AUTO ĐÁNH BOSS HÀNG NGÀY", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["amber"]).pack(side="left")
+        ctk.CTkSwitch(bh, text="Bật", variable=self.var_boss_enabled, command=lambda: self._save_all_settings(silent=True)).pack(side="right")
+        ctk.CTkButton(bh, text="⚔ Đánh Boss ngay", width=116, height=24, fg_color="#78350F", hover_color=C["amber"], text_color="#FEF3C7", font=ctk.CTkFont("Segoe UI", 11, "bold"), command=self._on_trigger_boss_now).pack(side="right", padx=(0, 6))
+        ctk.CTkButton(bh, text="🧪 Test Viễn Chinh", width=116, height=24, fg_color="#1E3A5F", hover_color=C["primary"], text_color="#DBEAFE", font=ctk.CTkFont("Segoe UI", 11, "bold"), command=self._on_test_battle_now).pack(side="right", padx=(0, 6))
+
+        bh_r = ctk.CTkFrame(c4, fg_color="transparent")
+        bh_r.pack(fill="x", padx=12, pady=(2, 4))
+        ctk.CTkLabel(bh_r, text="Khung giờ:", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["sub"]).pack(side="left", padx=(0, 8))
+        for hr in DAILY_BOSS_HOURS:
+            vh = tk.BooleanVar(value=(hr in saved_boss_hours))
+            self.var_boss_hours[hr] = vh
+            ctk.CTkCheckBox(bh_r, text=f"{hr}h", variable=vh, width=54, font=ctk.CTkFont("Segoe UI", 11)).pack(side="left", padx=(0, 6))
+
+        bo_r = ctk.CTkFrame(c4, fg_color="transparent")
+        bo_r.pack(fill="x", padx=12, pady=(2, 4))
+        ctk.CTkLabel(bo_r, text="Tối đa (phút):", text_color=C["sub"], font=ctk.CTkFont("Segoe UI", 11)).pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(bo_r, textvariable=self.var_boss_max_min, width=52, height=24, fg_color=C["card"]).pack(side="left", padx=(0, 12))
+        ctk.CTkCheckBox(bo_r, text="Triệu hồi Rồng Bái Sư", variable=self.var_boss_apprentice, font=ctk.CTkFont("Segoe UI", 11)).pack(side="left", padx=(0, 12))
+        ctk.CTkCheckBox(bo_r, text="Tự tung Skill (≥100 NL)", variable=self.var_boss_skills, font=ctk.CTkFont("Segoe UI", 11)).pack(side="left")
+
+        bb_r = ctk.CTkFrame(c4, fg_color="transparent")
+        bb_r.pack(fill="x", padx=12, pady=(2, 8))
+        ctk.CTkLabel(bb_r, text="Mua Buff (tắt mặc định):", text_color=C["sub"], font=ctk.CTkFont("Segoe UI", 11)).pack(side="left", padx=(0, 8))
+        ctk.CTkCheckBox(bb_r, text="Buff Công (+)", variable=self.var_boss_buff_atk, font=ctk.CTkFont("Segoe UI", 11)).pack(side="left", padx=(0, 12))
+        ctk.CTkCheckBox(bb_r, text="Buff Máu (+)", variable=self.var_boss_buff_hp, font=ctk.CTkFont("Segoe UI", 11)).pack(side="left")
 
 
         # --- TAB 2: TREO 24/7 & THÔNG BÁO (Gọn sạch, chỉ giữ tính năng cho người dùng) ---
@@ -1653,6 +1698,20 @@ class DaoRongStudioV10(ctk.CTk):
             "stop_on_rare_count": as_rare_val,
             "stop_on_epic_or_event": bool(self.var_as_epic.get()),
         }
+        try:
+            boss_max_min = max(2, min(60, int(self.var_boss_max_min.get() or 20)))
+        except ValueError:
+            boss_max_min = 20
+        boss_hours = [hr for hr, vh in getattr(self, "var_boss_hours", {}).items() if vh.get()]
+        self.config_data["auto_boss"] = {
+            "enabled": bool(getattr(self, "var_boss_enabled", tk.BooleanVar(value=False)).get()),
+            "hours": boss_hours if boss_hours else list(DAILY_BOSS_HOURS),
+            "max_duration_minutes": boss_max_min,
+            "buy_atk_buff": bool(getattr(self, "var_boss_buff_atk", tk.BooleanVar(value=False)).get()),
+            "buy_hp_buff": bool(getattr(self, "var_boss_buff_hp", tk.BooleanVar(value=False)).get()),
+            "use_skills": bool(getattr(self, "var_boss_skills", tk.BooleanVar(value=True)).get()),
+            "summon_apprentice": bool(getattr(self, "var_boss_apprentice", tk.BooleanVar(value=True)).get()),
+        }
         acc = self.var_accuracy.get()
         self.config_data["accuracy_mode"] = acc
         self.config_data["confidence"] = dict(ACCURACY_PRESETS.get(acc, ACCURACY_PRESETS["Chuẩn"]))
@@ -1796,7 +1855,75 @@ class DaoRongStudioV10(ctk.CTk):
         self.btn_play_pause.configure(text="⏸  TẠM DỪNG (Ctrl+Enter)", fg_color=C["amber"], text_color="#451A03")
         self.bot.start(restart_from_egg=restart_from_egg)
 
+    def _on_trigger_boss_now(self) -> None:
+        self._save_all_settings(silent=True)
+        active = self._active_bots()
+        if not active:
+            messagebox.showinfo("Chưa chạy bot", "Hãy bấm BẮT ĐẦU ở tab Điều Khiển trước, sau đó bấm '⚔ Đánh Boss ngay' để bot tự vào sảnh Boss!")
+            return
+        for b in active:
+            b.config["auto_boss"] = dict(self.config_data.get("auto_boss", default_boss_config()))
+            b.trigger_boss_now()
+        self.append_log(f"[BOSS] Đã gửi lệnh vào đánh Boss ngay cho {len(active)} phiên bot đang chạy.")
+
+    def _on_test_battle_now(self) -> None:
+        """Test riêng thao tác trong trận (Bái sư -> Giữ Triệu Hồi -> Skill) trực tiếp trên Viễn Chinh."""
+        self._save_all_settings(silent=True)
+        prev = getattr(self, "_battle_test_bot", None)
+        if prev is not None and not prev.should_stop():
+            prev.stop()
+            self._battle_test_bot = None
+            self.append_log("[TEST TRẬN] Đã dừng phiên test đánh trận.")
+            return
+
+        ctrl_mode = self.config_data.get("control_mode", "windows")
+        adb_obj = None
+        adb_serial = ""
+        lbl = "Test Windows"
+        if ctrl_mode == "adb":
+            sels = [s for s, v in self.adb_device_vars.items() if v.get()]
+            if not sels:
+                messagebox.showwarning("Chưa chọn thiết bị ADB", "Bạn đang ở chế độ ADB — hãy bấm 'Quét ADB' và tick 1 giả lập trước khi test!")
+                return
+            adb_obj = self.adb_ctrl
+            adb_serial = sels[0]
+            lbl = f"Test ADB {adb_serial}"
+
+        test_bot = DaoRongBot(
+            BASE_DIR,
+            dict(self.config_data),
+            lambda m, l=lbl: self.append_log(f"[{l}] {m}"),
+            lambda st: None,
+            alert_callback=None,
+            adb=adb_obj,
+            adb_serial=adb_serial,
+            account_label=lbl,
+            shared_text_matcher=self.shared_text_matcher,
+            shared_name_cache=self.shared_name_cache,
+            shared_calibrator=self.shared_calibrator,
+            shared_pair_stats=self.shared_pair_stats,
+            shared_yolo=self.shared_yolo,
+        )
+        self._battle_test_bot = test_bot
+        self._switch_tab("control")
+
+        def _worker():
+            try:
+                test_bot.boss_runner.run_battle_test_only()
+            except Exception as exc:
+                self.append_log(f"[TEST TRẬN LỖI] {exc}")
+            finally:
+                test_bot.stop()
+                if getattr(self, "_battle_test_bot", None) is test_bot:
+                    self._battle_test_bot = None
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def on_stop_all(self) -> None:
+        _tb = getattr(self, '_battle_test_bot', None)
+        if _tb is not None:
+            _tb.stop()
+            self._battle_test_bot = None
         if self.bot is not None and self.bot.is_running:
             self.bot.stop()
         for b in self.multi_bots.values():

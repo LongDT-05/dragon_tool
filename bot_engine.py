@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from actions import InputController
+from boss_engine import AutoBossRunner
 from ocr_engine import extract_stars, DragonTextMatcher, load_dragon_catalog, normalize_vn
 import random
 from notifier import AlertNotifier
@@ -182,6 +183,7 @@ class DaoRongBot:
         self.ocr_dict = OcrAdaptiveDictionary(self.base_dir / "ocr_learned_map.json")
         self.rare_saver = RareMomentSaver(self.base_dir / "lich_su_rong_quy")
         self._next_break_ts = 0.0
+        self.boss_runner = AutoBossRunner(self)
         # Sổ Tay Rồng Vừa Lai: lưu {(Độ hiếm, Số sao): số con vừa cất chờ hóa bụi} -> 0% hóa bụi nhầm rồng cũ!
         self._session_dust_ledger: Dict[Tuple[str, int], int] = {}
         self._wd_last_frame = None
@@ -2504,6 +2506,11 @@ class DaoRongBot:
         except Exception:
             pass
 
+    def trigger_boss_now(self) -> None:
+        """Yêu cầu bot vào đánh Boss ngay ở điểm dừng an toàn kế tiếp."""
+        self.boss_runner.request_immediate_run()
+        self.log("[BOSS] Đã nhận lệnh vào đánh Boss ngay sau lượt hiện tại!")
+
     def _run_loop(self) -> None:
         mode_lbl = "Chỉ Auto Lai" if self.is_breed_only else "Lai + Hóa Bụi"
         ctrl_lbl = f"Chạy Ngầm ADB ({self.adb_serial})" if self.input.is_adb_mode else "Chuột Tự Nhiên"
@@ -2535,6 +2542,11 @@ class DaoRongBot:
                 if self._need_rescan:
                     self._need_rescan = False
                     state = self.detect_current_screen(for_restart=False)
+                    continue
+
+                if state in (BotState.OPEN_BREED, BotState.SELECT_PARENTS) and self.boss_runner.should_trigger_now():
+                    self.boss_runner.run_boss_session()
+                    state = BotState.OPEN_BREED
                     continue
 
                 state = handlers[state]()

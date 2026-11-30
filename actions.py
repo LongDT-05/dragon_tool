@@ -180,3 +180,33 @@ class InputController:
 
         time.sleep(max(0.05, self._humanize_delay(hold_end)))
         pyautogui.mouseUp(ex, ey, button="left")
+
+    def hold_press(
+        self,
+        x: int,
+        y: int,
+        duration: float = 2.0,
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Nhấn giữ liên tục tại (x, y) trong duration giây (hỗ trợ cả ADB ngầm và Chuột Windows)."""
+        if stop_check and stop_check():
+            return
+        if self.is_adb_mode:
+            self.adb.long_press(
+                self.adb_serial,
+                int(x),
+                int(y),
+                duration_ms=int(max(0.3, duration) * 1000),
+                jitter_px=2 if self.human_like else 0,
+            )
+            return
+
+        self._require_pyautogui()
+        jx, jy = self._human_offset() if self.human_like else (0, 0)
+        tx, ty = int(x + jx), int(y + jy)
+        self._move_bezier(tx, ty, duration=0.04)
+        pyautogui.mouseDown(tx, ty, button="left")
+        try:
+            self.sleep_interruptible(max(0.2, duration), stop_check)
+        finally:
+            pyautogui.mouseUp(tx, ty, button="left")

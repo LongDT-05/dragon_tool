@@ -331,6 +331,22 @@ class AdbController:
             err = proc.stderr.decode("utf-8", errors="ignore").strip() or proc.stdout.decode("utf-8", errors="ignore").strip()
             raise RuntimeError(f"ADB swipe thất bại (code={proc.returncode}): {err or 'device offline'}")
 
+    def long_press(self, serial: str, x: int, y: int, duration_ms: int = 1800, jitter_px: int = 2) -> None:
+        """Nhấn giữ liên tục tại (x, y) bằng ADB swipe đứng yên (dùng để triệu hồi rồng khi đánh Boss)."""
+        jx = random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0
+        jy = random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0
+        tx, ty = max(1, int(x + jx)), max(1, int(y + jy))
+        dur = max(300, int(duration_ms))
+        timeout_s = max(6.0, (dur / 1000.0) + 5.0)
+        proc = self._run(
+            ["shell", "input", "swipe", str(tx), str(ty), str(tx), str(ty), str(dur)],
+            serial=serial,
+            timeout=timeout_s,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="ignore").strip() or proc.stdout.decode("utf-8", errors="ignore").strip()
+            raise RuntimeError(f"ADB long_press thất bại (code={proc.returncode}): {err or 'device offline'}")
+
     def get_foreground_package(self, serial: str) -> str:
         """Lấy tên package ứng dụng đang mở trên màn hình Android (dùng cho Watchdog 24/7)."""
         import re as _re
