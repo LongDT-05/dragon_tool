@@ -193,7 +193,7 @@ class DaoRongStudioV10(ctk.CTk):
 
         self.title(f"DaoRong_tool v{CURRENT_VERSION}")
         self.geometry("940x630")
-        self.minsize(840, 560)
+        self.minsize(880, 580)
         self.configure(fg_color=C["bg"])
 
         ico_file = BASE_DIR / "app_icon.ico"
@@ -278,11 +278,11 @@ class DaoRongStudioV10(ctk.CTk):
         nav_pill.pack(side="left", padx=8, pady=9)
         for key, label in [
             ("dashboard", "🎮 Điều Khiển"),
-            ("dragons", "🧠 Luật Rồng (AI)"),
+            ("dragons", "🧠 Luật Rồng"),
             ("settings", "⚙️ Cài Đặt"),
         ]:
             b = ctk.CTkButton(
-                nav_pill, text=label, width=124, height=30, corner_radius=8,
+                nav_pill, text=label, width=106, height=30, corner_radius=8,
                 fg_color="transparent", hover_color=C["card2"], text_color=C["sub"],
                 font=ctk.CTkFont("Segoe UI", 12, "bold"),
                 command=lambda k=key: self._show_page(k),
@@ -295,7 +295,7 @@ class DaoRongStudioV10(ctk.CTk):
         right_tools.pack(side="right", padx=14)
 
         self.btn_check_update = ctk.CTkButton(
-            right_tools, text="⬇ Cập nhật", width=90, height=30, corner_radius=8,
+            right_tools, text="⬇ Cập nhật", width=82, height=30, corner_radius=8,
             fg_color=C["card2"], hover_color=C["primary"], text_color=C["text"],
             font=ctk.CTkFont("Segoe UI", 11, "bold"),
             command=lambda: self._check_update_async(silent=False),
@@ -303,13 +303,13 @@ class DaoRongStudioV10(ctk.CTk):
         self.btn_check_update.pack(side="right", padx=(6, 0))
 
         ctk.CTkButton(
-            right_tools, text="📌 Mini-HUD", width=92, height=30, corner_radius=8,
+            right_tools, text="📌 HUD", width=66, height=30, corner_radius=8,
             fg_color=C["card2"], hover_color=C["border"], text_color=C["accent"],
             font=ctk.CTkFont("Segoe UI", 11, "bold"), command=self._toggle_mini_hud,
         ).pack(side="right", padx=(6, 0))
 
         ctk.CTkButton(
-            right_tools, text="🩺 Kiểm tra", width=88, height=30, corner_radius=8,
+            right_tools, text="🩺 Kiểm tra", width=78, height=30, corner_radius=8,
             fg_color=C["card2"], hover_color=C["border"], text_color=C["green"],
             font=ctk.CTkFont("Segoe UI", 11, "bold"), command=self._run_preflight_ui,
         ).pack(side="right", padx=(6, 0))
@@ -475,21 +475,21 @@ class DaoRongStudioV10(ctk.CTk):
         r2.pack(fill="x", padx=12, pady=4)
         ctk.CTkLabel(r2, text="Bố/Mẹ:", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["sub"]).pack(side="left", padx=(0, 6))
         self._thumb_refs: Dict[str, Any] = {}
-        self.lbl_thumb_p1 = ctk.CTkLabel(r2, text="", width=34, height=34, corner_radius=6, fg_color=C["console"])
+        self.lbl_thumb_p1 = ctk.CTkLabel(r2, text="", width=28, height=28, corner_radius=6, fg_color=C["console"])
         self.lbl_thumb_p1.pack(side="left", padx=(0, 4))
         self.var_p1 = tk.StringVar(value=self.config_data.get("selected_parent_1", "") or "(Chưa có mẫu)")
         self.combo_p1 = ctk.CTkOptionMenu(
-            r2, variable=self.var_p1, values=["(Chưa có mẫu)"], width=152, height=28, corner_radius=7,
+            r2, variable=self.var_p1, values=["(Chưa có mẫu)"], width=136, height=28, corner_radius=7, dynamic_resizing=False,
             fg_color=C["console"], button_color=C["card2"], font=ctk.CTkFont("Segoe UI", 11),
             command=lambda _v: self._refresh_parent_thumbs(),
         )
         self.combo_p1.pack(side="left", padx=(0, 6))
 
-        self.lbl_thumb_p2 = ctk.CTkLabel(r2, text="", width=34, height=34, corner_radius=6, fg_color=C["console"])
+        self.lbl_thumb_p2 = ctk.CTkLabel(r2, text="", width=28, height=28, corner_radius=6, fg_color=C["console"])
         self.lbl_thumb_p2.pack(side="left", padx=(0, 4))
         self.var_p2 = tk.StringVar(value=self.config_data.get("selected_parent_2", "") or "(Chưa có mẫu)")
         self.combo_p2 = ctk.CTkOptionMenu(
-            r2, variable=self.var_p2, values=["(Chưa có mẫu)"], width=152, height=28, corner_radius=7,
+            r2, variable=self.var_p2, values=["(Chưa có mẫu)"], width=136, height=28, corner_radius=7, dynamic_resizing=False,
             fg_color=C["console"], button_color=C["card2"], font=ctk.CTkFont("Segoe UI", 11),
             command=lambda _v: self._refresh_parent_thumbs(),
         )
@@ -525,7 +525,7 @@ class DaoRongStudioV10(ctk.CTk):
         rare_card.grid(row=0, column=1, sticky="nsew")
         rhdr = ctk.CTkFrame(rare_card, fg_color="transparent")
         rhdr.pack(fill="x", padx=12, pady=(8, 4))
-        ctk.CTkLabel(rhdr, text="★ RỒNG QUÝ VỪA NỔ", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color="#FACC15").pack(side="left")
+        ctk.CTkLabel(rhdr, text="★ RỒNG QUÝ", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color="#FACC15").pack(side="left")
         ctk.CTkButton(rhdr, text="Cày Bụi", width=62, height=22, corner_radius=6, fg_color="#064E3B", hover_color="#047857", font=ctk.CTkFont("Segoe UI", 10, "bold"), command=lambda: self._quick_goal_setup("dust")).pack(side="right", padx=(4, 0))
         ctk.CTkButton(rhdr, text="Săn Hiếm", width=66, height=22, corner_radius=6, fg_color="#78350F", hover_color="#92400E", font=ctk.CTkFont("Segoe UI", 10, "bold"), command=lambda: self._quick_goal_setup("hunt")).pack(side="right")
 
@@ -588,8 +588,6 @@ class DaoRongStudioV10(ctk.CTk):
         ).pack(side="left", padx=(6, 0))
 
         ctk.CTkButton(ai_top, text="Thử đọc rồng", width=95, height=24, corner_radius=6, fg_color=C["card2"], hover_color=C["primary"], font=ctk.CTkFont("Segoe UI", 10, "bold"), command=self._test_read_live_dragon).pack(side="right", padx=(6, 0))
-        ctk.CTkButton(ai_top, text="Mẫu: Săn 24★", width=92, height=24, corner_radius=6, fg_color=C["card2"], font=ctk.CTkFont("Segoe UI", 10), command=lambda: self.var_ai_rule.set("Cất và hóa bụi toàn bộ rồng lai ra, chỉ chúc phúc và giữ Rồng Lửa Xanh Biển (24 sao)")).pack(side="right", padx=(6, 0))
-        ctk.CTkButton(ai_top, text="Mẫu: Cày bụi", width=90, height=24, corner_radius=6, fg_color=C["card2"], font=ctk.CTkFont("Segoe UI", 10), command=lambda: self.var_ai_rule.set("Bán hết phổ biến, cất nguyên liệu, giữ toàn bộ hiếm, cực hiếm và event")).pack(side="right")
 
         ai_in = ctk.CTkFrame(ai_card, fg_color="transparent")
         ai_in.pack(fill="x", padx=12, pady=(2, 10))
@@ -1336,8 +1334,8 @@ class DaoRongStudioV10(ctk.CTk):
                 try:
                     with Image.open(p) as im:
                         im_rgb = im.convert("RGB")
-                        im_rgb.thumbnail((32, 32))
-                        cimg = ctk.CTkImage(light_image=im_rgb, dark_image=im_rgb, size=(32, 32))
+                        im_rgb.thumbnail((26, 26))
+                        cimg = ctk.CTkImage(light_image=im_rgb, dark_image=im_rgb, size=(26, 26))
                     self._thumb_refs[key] = cimg
                     lbl.configure(image=cimg, text="")
                     continue
@@ -1906,7 +1904,7 @@ class DaoRongStudioV10(ctk.CTk):
         try:
             if self.config_data.get("control_mode", "windows") == "adb":
                 cnt = sum(1 for v in self.adb_device_vars.values() if v.get())
-                txt = f"● ADB sẵn sàng ({cnt} thiết bị)" if cnt > 0 else "● Chế độ ADB (chưa quét)"
+                txt = f"● ADB: {cnt}" if cnt > 0 else "● ADB"
                 self.lbl_ld_status.configure(text=txt, text_color=C["green"] if cnt > 0 else C["amber"])
             else:
                 kw = self.config_data.get("window_title_keyword", "AUTO")
