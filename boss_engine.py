@@ -92,7 +92,7 @@ def is_boss_dead_in_lobby(screen: np.ndarray, text_matcher: Optional[Any] = None
     # Dự phòng OCR nếu ánh sáng lạ
     if yellow_ratio < 0.08 and text_matcher is not None:
         try:
-            raw = text_matcher.read_raw_text(roi)
+            raw = text_matcher.read_name_crop(roi)
             norm = normalize_vn(raw)
             if any(kw in norm for kw in ("tieu diet", "dung si", "diet boss")):
                 return True, f"{info},ocr={raw!r}"
@@ -215,7 +215,7 @@ class AutoBossRunner:
         tpl = self.bot.ui_dir / name
         if not tpl.is_file():
             return None
-        m = self.bot.vision.find_template(tpl, threshold=threshold, screen=screen, rect=rect)
+        m = self.bot.vision.find_template(tpl, threshold=threshold, screen_bgr=screen, rect=rect)
         return m if m.found else None
 
     def _click_ui_or_rel(
@@ -240,7 +240,7 @@ class AutoBossRunner:
         for _ in range(4):
             if self.bot.should_stop():
                 return
-            screen, rect = self.bot._grab()
+            screen, rect = self.bot.vision.capture_window()
             if self._find_ui("btn_boss_icon.png", screen, rect, threshold=0.72) is not None:
                 # Nếu bảng Lai không che, vẫn kiểm tra có nút X nào không
                 xm = self.bot._find_any_close_x(screen=screen, rect=rect)
@@ -260,7 +260,7 @@ class AutoBossRunner:
         for attempt in range(1, 4):
             if self.bot.should_stop():
                 return False
-            screen, rect = self.bot._grab()
+            screen, rect = self.bot.vision.capture_window()
 
             # Đã ở sẵn trong Sảnh Boss hoặc trong trận?
             if (
@@ -274,14 +274,14 @@ class AutoBossRunner:
             self._click_ui_or_rel("btn_boss_icon.png", REL_BOSS_ICON, screen, rect, threshold=0.68, post_delay=0.95)
 
             # Click thẻ Boss Hàng Ngày (thẻ đầu tiên bên trái)
-            screen2, rect2 = self.bot._grab()
+            screen2, rect2 = self.bot.vision.capture_window()
             cx, cy = self._rel_to_abs(rect2, REL_DAILY_CARD)
             self.bot.input.click(cx, cy, post_delay=1.2, stop_check=self.bot.should_stop)
 
             # Đợi xác nhận đã vào Sảnh Boss
             wait_end = time.monotonic() + 4.5
             while time.monotonic() < wait_end and not self.bot.should_stop():
-                scr3, r3 = self.bot._grab()
+                scr3, r3 = self.bot.vision.capture_window()
                 if (
                     self._find_ui("btn_boss_tham_chien.png", scr3, r3, threshold=0.68) is not None
                     or self._find_ui("btn_boss_back_island.png", scr3, r3, threshold=0.68) is not None
@@ -290,7 +290,7 @@ class AutoBossRunner:
                 self.bot.input.sleep_interruptible(0.45, self.bot.should_stop)
 
             # Nếu thẻ Boss chưa mở hoặc đã kết thúc -> đóng popup Boss
-            scr_c, rc = self.bot._grab()
+            scr_c, rc = self.bot.vision.capture_window()
             px, py = self._rel_to_abs(rc, REL_POPUP_CLOSE_X)
             self.bot.input.click(px, py, post_delay=0.5, stop_check=self.bot.should_stop)
         return False
@@ -301,7 +301,7 @@ class AutoBossRunner:
         buy_hp = bool(cfg.get("buy_hp_buff", False))
         if not buy_atk and not buy_hp:
             return
-        _, rect = self.bot._grab()
+        _, rect = self.bot.vision.capture_window()
         if buy_atk:
             self.bot.log("[BOSS] Người dùng bật mua Buff Công -> bấm 1 lần.")
             ax, ay = self._rel_to_abs(rect, REL_BUFF_ATK)
@@ -339,7 +339,7 @@ class AutoBossRunner:
         self.bot.log(f"[BOSS] Vào trận đánh lượt #{round_idx}...")
         self.bot.input.sleep_interruptible(0.85, self.bot.should_stop)
 
-        screen, rect = self.bot._grab()
+        screen, rect = self.bot.vision.capture_window()
         # 1. Click Rồng Bái Sư (1 lần duy nhất)
         if cfg.get("summon_apprentice", True):
             apx, apy = self._rel_to_abs(rect, REL_APPRENTICE)
@@ -363,7 +363,7 @@ class AutoBossRunner:
             try:
                 while (time.monotonic() - hold_start) < 55.0 and not self.bot.should_stop():
                     self.bot.input.sleep_interruptible(0.12, self.bot.should_stop)
-                    scr, r = self.bot._grab()
+                    scr, r = self.bot.vision.capture_window()
                     if self._find_ui("btn_boss_quay_ve.png", scr, r, threshold=0.68) is not None:
                         break
                     if self._find_ui("btn_boss_tham_chien.png", scr, r, threshold=0.72) is not None:
@@ -378,7 +378,7 @@ class AutoBossRunner:
             # Chế độ ADB ngầm: giữ nhịp nhanh 1.1s khi còn nhiều rồng, tự giảm xuống 0.32s khi gần tới con cuối
             # và DỪNG NGAY LẬP TỨC ngay nhịp đầu tiên thấy thẻ rồng cuối tối (không giữ thêm!)
             while (time.monotonic() - hold_start) < 55.0 and not self.bot.should_stop():
-                scr_pre, r_pre = self.bot._grab()
+                scr_pre, r_pre = self.bot.vision.capture_window()
                 if self._find_ui("btn_boss_quay_ve.png", scr_pre, r_pre, threshold=0.68) is not None:
                     self._click_ui_or_rel("btn_boss_quay_ve.png", REL_QUAY_VE, scr_pre, r_pre, threshold=0.68, post_delay=1.3)
                     return True
@@ -396,7 +396,7 @@ class AutoBossRunner:
         max_battle_sec = 120.0 if test_mode else 78.0
         no_summon_streak = 0
         while (time.monotonic() - round_start) < max_battle_sec and not self.bot.should_stop():
-            scr, r = self.bot._grab()
+            scr, r = self.bot.vision.capture_window()
             if self._find_ui("btn_boss_quay_ve.png", scr, r, threshold=0.68) is not None:
                 if test_mode:
                     self.bot.log("[TEST TRẬN] Đã thấy bảng kết thúc trận -> dừng test an toàn!")
@@ -424,7 +424,7 @@ class AutoBossRunner:
             self.bot.input.sleep_interruptible(0.65, self.bot.should_stop)
 
         if not test_mode:
-            scr_f, rf = self.bot._grab()
+            scr_f, rf = self.bot.vision.capture_window()
             if self._find_ui("btn_boss_quay_ve.png", scr_f, rf, threshold=0.65) is not None:
                 self._click_ui_or_rel("btn_boss_quay_ve.png", REL_QUAY_VE, scr_f, rf, threshold=0.65, post_delay=1.3)
         return True
@@ -448,7 +448,7 @@ class AutoBossRunner:
         for _ in range(4):
             if self.bot.should_stop():
                 return
-            scr, rect = self.bot._grab()
+            scr, rect = self.bot.vision.capture_window()
             # Nếu đang kẹt popup kết quả thì bấm Quay về trước
             if self._find_ui("btn_boss_quay_ve.png", scr, rect, threshold=0.68) is not None:
                 self._click_ui_or_rel("btn_boss_quay_ve.png", REL_QUAY_VE, scr, rect, threshold=0.68, post_delay=1.1)
@@ -499,9 +499,9 @@ class AutoBossRunner:
                 if not self.bot.wait_if_paused():
                     break
                 # Giữ Watchdog không báo nhầm trong lúc chờ cooldown Boss
-                self.bot._last_watchdog_ts = time.monotonic()
+                self.bot._wd_last_change_ts = time.monotonic()
 
-                scr, rect = self.bot._grab()
+                scr, rect = self.bot.vision.capture_window()
 
                 # 1. Nếu đang có popup Quay về -> bấm luôn
                 if self._find_ui("btn_boss_quay_ve.png", scr, rect, threshold=0.68) is not None:
@@ -535,7 +535,7 @@ class AutoBossRunner:
                 )
 
                 # Kiểm tra nhanh xem đã vào trận chưa
-                scr_after, rect_after = self.bot._grab()
+                scr_after, rect_after = self.bot.vision.capture_window()
                 if (
                     self._find_ui("btn_boss_tham_chien.png", scr_after, rect_after, threshold=0.68) is None
                     and self._find_ui("btn_boss_back_island.png", scr_after, rect_after, threshold=0.68) is None
@@ -556,12 +556,9 @@ class AutoBossRunner:
             self.bot.log(summary)
             try:
                 if self.bot.config.get("enable_remote_notify", False):
-                    self.bot.notifier.notify_async(
-                        title=f"⚔ Xong Boss {boss_hour}h [{self.bot.account_label}]",
-                        body=summary,
-                    )
+                    self.bot.notifier.send_async(f"[{self.bot.account_label}] {summary}")
             except Exception:
                 pass
         finally:
-            self.bot._last_watchdog_ts = time.monotonic()
-            self.bot._last_watchdog_frame = None
+            self.bot._wd_last_change_ts = time.monotonic()
+            self.bot._wd_last_frame = None
