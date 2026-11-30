@@ -133,23 +133,38 @@ class AdbController:
             if len(parts) >= 2 and parts[1] == "device":
                 online_serials.append(parts[0])
 
-        # Chỉ tự connect cổng ngoài (BlueStacks/MuMu/Nox) nếu chưa có thiết bị nào,
-        # TUYỆT ĐỐI không connect 127.0.0.1:5555 khi emulator-5554 đã có (vì là CÙNG 1 cửa sổ LDPlayer!)
-        if auto_connect_ports and not online_serials:
-            for port in (5555, 5557, 5559, 7555, 16384):
+        # Tự quét song song các cổng ADB phụ (LDPlayer tab #2 = 5557, #3 = 5559, BlueStacks/MuMu)
+        # kể cả khi tab #1 (emulator-5554) đã kết nối sẵn; bỏ qua cổng nào đã có emulator-(port-1)!
+        if auto_connect_ports:
+            existing_emu = set()
+            for s in online_serials:
+                if s.startswith("emulator-"):
+                    try:
+                        existing_emu.add(int(s.split("-")[1]))
+                    except ValueError:
+                        pass
+            candidate_ports = [
+                p for p in (5555, 5557, 5559, 5561, 5563, 7555, 16384)
+                if (p - 1) not in existing_emu and f"127.0.0.1:{p}" not in online_serials
+            ]
+            if candidate_ports:
+                from concurrent.futures import ThreadPoolExecutor
+                def _try_conn(p: int) -> None:
+                    try:
+                        self._run(["connect", f"127.0.0.1:{p}"], timeout=0.9)
+                    except Exception:
+                        pass
+                with ThreadPoolExecutor(max_workers=len(candidate_ports)) as pool:
+                    list(pool.map(_try_conn, candidate_ports))
                 try:
-                    self._run(["connect", f"127.0.0.1:{port}"], timeout=1.0)
+                    proc = self._run(["devices"], timeout=5.0)
+                    lines = proc.stdout.decode("utf-8", errors="ignore").splitlines()
+                    for line in lines[1:]:
+                        parts = line.strip().split()
+                        if len(parts) >= 2 and parts[1] == "device" and parts[0] not in online_serials:
+                            online_serials.append(parts[0])
                 except Exception:
                     pass
-            try:
-                proc = self._run(["devices"], timeout=5.0)
-                lines = proc.stdout.decode("utf-8", errors="ignore").splitlines()
-                for line in lines[1:]:
-                    parts = line.strip().split()
-                    if len(parts) >= 2 and parts[1] == "device" and parts[0] not in online_serials:
-                        online_serials.append(parts[0])
-            except Exception:
-                pass
 
         # Khử trùng lặp cặp LDPlayer: emulator-(5554+2k) và 127.0.0.1:(5555+2k) là CÙNG 1 giả lập!
         emu_ports = set()
@@ -330,6 +345,122 @@ class AdbController:
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="ignore").strip() or proc.stdout.decode("utf-8", errors="ignore").strip()
             raise RuntimeError(f"ADB swipe thất bại (code={proc.returncode}): {err or 'device offline'}")
+
+    def long_press(self, serial: str, x: int, y: int, duration_ms: int = 1800, jitter_px: int = 2) -> None:
+        """Nhấn giữ liên tục tại (x, y) bằng ADB swipe đứng yên (dùng để triệu hồi rồng khi đánh Boss)."""
+        jx = random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0
+        jy = random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0
+        tx, ty = max(1, int(x + jx)), max(1, int(y + jy))
+        dur = max(300, int(duration_ms))
+        timeout_s = max(6.0, (dur / 1000.0) + 5.0)
+        proc = self._run(
+            ["shell", "input", "swipe", str(tx), str(ty), str(tx), str(ty), str(dur)],
+            serial=serial,
+            timeout=timeout_s,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="ignore").strip() or proc.stdout.decode("utf-8", errors="ignore").strip()
+            raise RuntimeError(f"ADB long_press thất bại (code={proc.returncode}): {err or 'device offline'}")
+
+    def _detect_touch_device(self, serial: str) -> Optional[Tuple[str, int, int]]:
+        """Tìm thiết bị cảm ứng /dev/input/eventX và giới hạn tọa độ (max_x, max_y) để nhấn giữ liên tục không nhả."""
+        cache = getattr(self, "_touch_dev_cache", None)
+        if cache is None:
+            self._touch_dev_cache = {}
+            cache = self._touch_dev_cache
+        if serial in cache:
+            return cache[serial]
+        import re as _re
+        try:
+            proc = self._run(["shell", "getevent", "-pl"], serial=serial, timeout=4.0)
+            out = proc.stdout.decode("utf-8", errors="ignore")
+            cur_dev = ""
+            max_x, max_y = 0, 0
+            found = None
+            for line in out.splitlines():
+                m_dev = _re.search(r"add device \d+:\s+(/dev/input/event\d+)", line)
+                if m_dev:
+                    if cur_dev and max_x > 0 and max_y > 0:
+                        found = (cur_dev, max_x, max_y)
+                        break
+                    cur_dev = m_dev.group(1)
+                    max_x, max_y = 0, 0
+                elif "ABS_MT_POSITION_X" in line or "0035" in line:
+                    mm = _re.search(r"max\s+(\d+)", line)
+                    if mm:
+                        max_x = int(mm.group(1))
+                elif "ABS_MT_POSITION_Y" in line or "0036" in line:
+                    mm = _re.search(r"max\s+(\d+)", line)
+                    if mm:
+                        max_y = int(mm.group(1))
+            if not found and cur_dev and max_x > 0 and max_y > 0:
+                found = (cur_dev, max_x, max_y)
+            cache[serial] = found
+            return found
+        except Exception:
+            cache[serial] = None
+            return None
+
+    def touch_down(self, serial: str, x: int, y: int, screen_w: int = 1280, screen_h: int = 720) -> str:
+        """
+        Nhấn giữ Y KHÔNG NHẢ tại (x, y) cho tới khi gọi touch_up().
+        Trả về chế độ đã dùng: 'motionevent', 'sendevent', hoặc '' nếu thiết bị không hỗ trợ giữ liên tục.
+        """
+        tx, ty = max(1, int(x)), max(1, int(y))
+        # Tầng 1: Android 10+ input motionevent DOWN
+        me_ok = getattr(self, "_motionevent_ok", None)
+        if me_ok is not False:
+            try:
+                proc = self._run(["shell", "input", "motionevent", "DOWN", str(tx), str(ty)], serial=serial, timeout=3.0)
+                out = (proc.stdout + proc.stderr).decode("utf-8", errors="ignore").lower()
+                if proc.returncode == 0 and "unknown" not in out and "error" not in out and "usage:" not in out:
+                    self._motionevent_ok = True
+                    return "motionevent"
+                self._motionevent_ok = False
+            except Exception:
+                self._motionevent_ok = False
+
+        # Tầng 2: Android 7-9 (LDPlayer 9) dùng sendevent giữ liên tục 100% không nhả
+        dev_info = self._detect_touch_device(serial)
+        if dev_info is not None:
+            dev, max_x, max_y = dev_info
+            sw = max(1, int(screen_w))
+            sh = max(1, int(screen_h))
+            rx = max(0, min(max_x, int(round(tx * max_x / sw))))
+            ry = max(0, min(max_y, int(round(ty * max_y / sh))))
+            cmd = (
+                f"sendevent {dev} 3 57 1 && "
+                f"sendevent {dev} 3 53 {rx} && "
+                f"sendevent {dev} 3 54 {ry} && "
+                f"sendevent {dev} 3 48 5 && "
+                f"sendevent {dev} 1 330 1 && "
+                f"sendevent {dev} 0 0 0"
+            )
+            proc = self._run(["shell", cmd], serial=serial, timeout=3.0)
+            if proc.returncode == 0:
+                return "sendevent"
+        return ""
+
+    def touch_up(self, serial: str, mode: str, x: int = 0, y: int = 0) -> None:
+        """Nhả tay ngay lập tức sau khi gọi touch_down()."""
+        if mode == "motionevent":
+            try:
+                self._run(["shell", "input", "motionevent", "UP", str(max(1, int(x))), str(max(1, int(y)))], serial=serial, timeout=3.0)
+            except Exception:
+                pass
+        elif mode == "sendevent":
+            dev_info = self._detect_touch_device(serial)
+            if dev_info is not None:
+                dev = dev_info[0]
+                cmd = (
+                    f"sendevent {dev} 3 57 -1 && "
+                    f"sendevent {dev} 1 330 0 && "
+                    f"sendevent {dev} 0 0 0"
+                )
+                try:
+                    self._run(["shell", cmd], serial=serial, timeout=3.0)
+                except Exception:
+                    pass
 
     def get_foreground_package(self, serial: str) -> str:
         """Lấy tên package ứng dụng đang mở trên màn hình Android (dùng cho Watchdog 24/7)."""

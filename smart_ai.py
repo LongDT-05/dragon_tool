@@ -265,20 +265,36 @@ class PersistentNameCache:
     def count(self) -> int:
         return len(self._entries)
 
+    @staticmethod
+    def _mean_text_bgr(crop_bgr: np.ndarray) -> Optional[np.ndarray]:
+        if crop_bgr is None or crop_bgr.size == 0 or crop_bgr.ndim != 3:
+            return None
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        mask = gray >= 135
+        if int(mask.sum()) < 15:
+            return None
+        return crop_bgr[mask].mean(axis=0).astype(np.float32)
+
     def match(
-        self, name_crop: np.ndarray, res_key: str, threshold: float = 0.89
+        self, name_crop: np.ndarray, res_key: str, threshold: float = 0.945
     ) -> Optional[Tuple[str, str, Optional[int], float]]:
-        """Trả về (canon_name, rarity, stars, score) trong ~1ms nhờ chữ ký chữ sáng có dung sai ±3px."""
+        """Trả về (canon_name, rarity, stars, score) trong ~1ms nhờ chữ ký chữ sáng + kiểm tra màu chữ."""
         if not self._has_text_signal(name_crop) or not self._sigs:
             return None
         # Cùng tỷ lệ 200x40 so với lõi 190x34 -> tự trượt ±5px ngang & ±3px dọc chống lệch khung!
         q_sig = self._make_sig(name_crop, (200, 40))
+        q_bgr = self._mean_text_bgr(name_crop)
         best_sc = 0.0
         best_key = None
         for key, tpl_sig in self._sigs.items():
             res = cv2.matchTemplate(q_sig, tpl_sig, cv2.TM_CCOEFF_NORMED)
             sc = float(res.max())
             if sc >= threshold and sc > best_sc:
+                # Kiểm tra màu chữ (né trường hợp chữ xanh Phổ biến khớp nhầm chữ tím/cam Cực hiếm!)
+                if q_bgr is not None and key in self._images:
+                    t_bgr = self._mean_text_bgr(self._images[key])
+                    if t_bgr is not None and float(np.linalg.norm(q_bgr - t_bgr)) > 32.0:
+                        continue
                 best_sc = sc
                 best_key = key
 

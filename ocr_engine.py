@@ -452,13 +452,26 @@ def _score_pair(target_words: List[str], ocr_words: List[str]) -> Tuple[float, b
         return 1.0, True
 
     char_sim = difflib.SequenceMatcher(None, t_str, o_str).ratio()
+    # Khớp 1-1 không dùng lại từ đã khớp (tránh 'lua' ăn ké vào 'la' của 'Xanh Lá')
+    avail = list(range(len(ocr_words)))
     word_sims = []
     word_ok = True
-    for tw in target_words:
-        bw = max((difflib.SequenceMatcher(None, tw, ow).ratio() for ow in ocr_words), default=0.0)
-        word_sims.append(bw)
+    # Ưu tiên khớp các từ dài/đặc trưng trước
+    order = sorted(range(len(target_words)), key=lambda idx: -len(target_words[idx]))
+    sim_by_idx = {}
+    for idx in order:
+        tw = target_words[idx]
+        best_j, bw = -1, 0.0
+        for j in avail:
+            s = difflib.SequenceMatcher(None, tw, ocr_words[j]).ratio()
+            if s > bw:
+                bw, best_j = s, j
+        if best_j >= 0:
+            avail.remove(best_j)
+        sim_by_idx[idx] = bw
         if bw < (0.50 if len(tw) <= 2 else 0.72):
             word_ok = False
+    word_sims = [sim_by_idx[i] for i in range(len(target_words))]
 
     avg_w = sum(word_sims) / max(1, len(word_sims))
     return round(0.45 * char_sim + 0.55 * avg_w, 3), word_ok

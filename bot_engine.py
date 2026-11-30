@@ -24,6 +24,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from actions import InputController
+try:
+    from boss_engine import AutoBossRunner
+except ImportError:
+    AutoBossRunner = None
 from ocr_engine import extract_stars, DragonTextMatcher, load_dragon_catalog, normalize_vn
 import random
 from notifier import AlertNotifier
@@ -182,6 +186,7 @@ class DaoRongBot:
         self.ocr_dict = OcrAdaptiveDictionary(self.base_dir / "ocr_learned_map.json")
         self.rare_saver = RareMomentSaver(self.base_dir / "lich_su_rong_quy")
         self._next_break_ts = 0.0
+        self.boss_runner = AutoBossRunner(self) if AutoBossRunner is not None else None
         # Sổ Tay Rồng Vừa Lai: lưu {(Độ hiếm, Số sao): số con vừa cất chờ hóa bụi} -> 0% hóa bụi nhầm rồng cũ!
         self._session_dust_ledger: Dict[Tuple[str, int], int] = {}
         self._wd_last_frame = None
@@ -1442,7 +1447,7 @@ class DaoRongBot:
                 nc, _, _ = self.vision.crop_roi(screen, rect, name_roi)
                 if PersistentNameCache._has_text_signal(nc):
                     res_key = f"{self._mode_key}_{rect.width}x{rect.height}"
-                    mem_hit = self.name_cache.match(nc, res_key, threshold=0.89)
+                    mem_hit = self.name_cache.match(nc, res_key, threshold=0.945)
                     if mem_hit is not None:
                         c_name, c_rar, c_stars, c_sc = mem_hit
                         synth_txt = f"{c_name} ({c_stars} sao)" if c_stars else c_name
@@ -1543,20 +1548,32 @@ class DaoRongBot:
                             return True
             return False
 
+        if getattr(self, "_pre_ok_guard_dummy", False) or (name_crop is not None and "pre_act" in locals()):
             need_star_verify = any(
                 any(ch.isdigit() for ch in str(r))
                 for r in (text_rules.get("bless", ""), text_rules.get("keep", ""), text_rules.get("sell", ""))
             )
             is_sensitive_g1 = _dragon_has_sensitive_star_rule(c_name)
-            # Luôn chạy OCR xác minh sao với rồng nằm trong luật Chúc phúc / Bán theo sao (kể cả khi mẫu cũ thiếu sao!)
-            must_ocr_g1 = (need_star_verify and (pre_act in ("sell", "bless") or c_sc < 0.93)) or is_sensitive_g1
-            if star_ok and must_ocr_g1 and (c_stars is not None or is_sensitive_g1):
+            is_rare_g1 = str(c_rar) in ("Hiếm", "Cực hiếm", "Event")
+            must_ocr_g1 = (
+                is_rare_g1
+                or is_sensitive_g1
+                or pre_act in ("sell", "bless")
+                or c_sc < 0.955
+                or need_star_verify
+            )
+            if star_ok and must_ocr_g1:
                 if not self.text_matcher.is_available:
                     star_ok = False
                 else:
-                    _, st_now = _get_ocr_once(nc_now)
-                    if st_now is None or st_now != c_stars:
+                    raw_now, st_now = _get_ocr_once(nc_now)
+                    if c_stars is not None and (st_now is None or st_now != c_stars):
                         star_ok = False
+                    elif raw_now:
+                        o_name, _, o_sc = self.text_matcher.identify_from_catalog(raw_now)
+                        if not o_name or o_sc < 0.80 or o_name != c_name:
+                            star_ok = False
+                            self.log_tech(f"[NHẬN DIỆN SỚM] Từ chối mẫu nhớ '{c_name}' (OCR: '{o_name or raw_now}' {o_sc:.2f})")
             if (
                 star_ok
                 and PersistentNameCache._has_text_signal(nc_now)
@@ -1569,13 +1586,13 @@ class DaoRongBot:
                 st_str = f" ({c_stars}★)" if c_stars else ""
                 self.log(f"⚡ Lai ra: {c_name}{st_str} [{c_rar}] → {act_vn} (nhớ trước 0ms)")
             else:
-                self.log_tech("[NHẬN DIỆN SỚM] Vùng tên/sao đổi hoặc chưa đọc rõ sao -> Đọc lại trực tiếp!")
+                self.log_tech("[NHẬN DIỆN SỚM] Vùng tên/sao đổi hoặc chưa khớp OCR -> Đọc lại trực tiếp!")
 
         # ƯU TIÊN 1: AI Bộ Nhớ Tự Học — nếu mẫu nhớ có số sao, BẮT BUỘC khớp với số sao OCR vừa đọc trên khung hiện tại!
         if action is None and has_rules and self.name_cache.count > 0:
             if name_crop is None:
                 name_crop, _, _ = self.vision.crop_roi(screen, rect, name_roi)
-            mem_hit = self.name_cache.match(name_crop, res_key, threshold=0.89)
+            mem_hit = self.name_cache.match(name_crop, res_key, threshold=0.945)
             if mem_hit is not None:
                 c_name, c_rar, c_stars, c_sc = mem_hit
                 synth_txt = f"{c_name} ({c_stars} sao)" if c_stars else c_name
@@ -1585,17 +1602,30 @@ class DaoRongBot:
                     for r in (text_rules.get("bless", ""), text_rules.get("keep", ""), text_rules.get("sell", ""))
                 )
                 is_sensitive_g2 = _dragon_has_sensitive_star_rule(c_name)
-                must_ocr_g2 = (need_star_verify2 and (not tm_mem.found or tm_mem.category in ("sell", "bless") or c_sc < 0.93)) or is_sensitive_g2
+                is_rare_g2 = str(c_rar) in ("Hiếm", "Cực hiếm", "Event")
+                must_ocr_g2 = (
+                    is_rare_g2
+                    or is_sensitive_g2
+                    or (not tm_mem.found)
+                    or tm_mem.category in ("sell", "bless")
+                    or c_sc < 0.955
+                    or need_star_verify2
+                )
                 star_verified = True
-                if must_ocr_g2 and (c_stars is not None or is_sensitive_g2):
+                if must_ocr_g2:
                     if not self.text_matcher.is_available:
                         star_verified = False
-                        self.log_tech(f"[AI CACHE] Từ chối mẫu nhớ {c_stars}★ vì OCR không khả dụng để xác minh sao!")
+                        self.log_tech(f"[AI CACHE] Từ chối mẫu nhớ '{c_name}' vì OCR không khả dụng!")
                     else:
-                        _, st_chk = _get_ocr_once(name_crop)
-                        if st_chk is None or st_chk != c_stars:
+                        raw_chk, st_chk = _get_ocr_once(name_crop)
+                        if c_stars is not None and (st_chk is None or st_chk != c_stars):
                             star_verified = False
                             self.log_tech(f"[AI CACHE] Từ chối mẫu nhớ {c_stars}★ (OCR hiện tại: {st_chk}★)!")
+                        elif raw_chk:
+                            o_name, _, o_sc = self.text_matcher.identify_from_catalog(raw_chk)
+                            if not o_name or o_sc < 0.80 or o_name != c_name:
+                                star_verified = False
+                                self.log_tech(f"[AI CACHE] Từ chối mẫu nhớ '{c_name}' (OCR đọc: '{o_name or raw_chk}' {o_sc:.2f})!")
                 if star_verified:
                     self._last_identified = (c_name, c_rar, c_stars)
                     if tm_mem.found:
@@ -1632,7 +1662,7 @@ class DaoRongBot:
                 self.log_tech(f"[ĐỌC TÊN] '{ocr_raw}' -> {tm.identified_name} [{tm.identified_rarity}, {tm.stars}★] | Luật: '{tm.rule_text}' ({tm.score:.2f})")
                 if tm.identified_name and tm.score >= 0.86:
                     self.ocr_dict.learn(ocr_raw, tm.identified_name)
-                if tm.identified_name and tm.score >= 0.88 and name_crop is not None and name_crop.size > 0:
+                if tm.identified_name and tm.score >= 0.92 and name_crop is not None and name_crop.size > 0:
                     self.name_cache.learn(name_crop, res_key, tm.identified_name, tm.identified_rarity, tm.stars)
                 if tm.found:
                     action = tm.category
@@ -1720,7 +1750,7 @@ class DaoRongBot:
                 clicked_b = True
                 self.log(f"[CHÚC PHÚC] Click ngay Chúc phúc tại {cached_b} -> Chờ hiệu ứng 2-3s xong rồi Cất...")
             else:
-                bless_thr = min(0.72, self._conf("button", 0.76))
+                bless_thr = min(0.68, self._conf("button", 0.76))
                 res_b = self._click_ui(
                     "btn_bless.png", timeout=5.0, threshold=bless_thr, retries=3, post_delay=0.25
                 )
@@ -2504,6 +2534,12 @@ class DaoRongBot:
         except Exception:
             pass
 
+    def trigger_boss_now(self) -> None:
+        """Yêu cầu bot vào đánh Boss ngay ở điểm dừng an toàn kế tiếp."""
+        if self.boss_runner is not None:
+            self.boss_runner.request_immediate_run()
+        self.log("[BOSS] Đã nhận lệnh vào đánh Boss ngay sau lượt hiện tại!")
+
     def _run_loop(self) -> None:
         mode_lbl = "Chỉ Auto Lai" if self.is_breed_only else "Lai + Hóa Bụi"
         ctrl_lbl = f"Chạy Ngầm ADB ({self.adb_serial})" if self.input.is_adb_mode else "Chuột Tự Nhiên"
@@ -2535,6 +2571,11 @@ class DaoRongBot:
                 if self._need_rescan:
                     self._need_rescan = False
                     state = self.detect_current_screen(for_restart=False)
+                    continue
+
+                if self.boss_runner is not None and state in (BotState.OPEN_BREED, BotState.SELECT_PARENTS) and self.boss_runner.should_trigger_now():
+                    self.boss_runner.run_boss_session()
+                    state = BotState.OPEN_BREED
                     continue
 
                 state = handlers[state]()
