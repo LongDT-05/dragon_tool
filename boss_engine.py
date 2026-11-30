@@ -146,8 +146,9 @@ def inspect_top_dragon_slots(screen: np.ndarray) -> Tuple[bool, bool, float]:
     last_bs = bs_vals[-1]
     tail2_bs = (bs_vals[-2] + bs_vals[-1]) / 2.0
     head_dark_cnt = sum(1 for v in bs_vals[:6] if v < 0.26)
-    # Ảnh thật: ô 9 sáng = 0.39, ô 9 tối = 0.14; ô 8 sáng = 0.34, tối = 0.18
-    last_card_dark = (last_bs < 0.21 and tail2_bs < 0.23 and head_dark_cnt >= 4)
+    # Ảnh thật: ô 9 sáng bs=0.39 / avgV=152; ô 9 tối bs=0.14 / avgV=138;
+    # Chỉ báo tối khi CẢ ô 9 lẫn các ô trước đều đã chuyển tối (tránh dừng sớm khi mới thả vài con!)
+    last_card_dark = (last_bs < 0.19 and tail2_bs < 0.21 and head_dark_cnt >= 5)
     near_end = (head_dark_cnt >= 4) or (bs_vals[-3] < 0.24)
     return last_card_dark, near_end, last_bs
 
@@ -368,29 +369,57 @@ class AutoBossRunner:
                         break
                     if self._find_ui("btn_boss_tham_chien.png", scr, r, threshold=0.72) is not None:
                         break
-                    last_dark, _, _ = inspect_top_dragon_slots(scr)
+                    if (time.monotonic() - hold_start) < 1.4:
+                        continue
+                    last_dark, _, last_bs = inspect_top_dragon_slots(scr)
                     if last_dark:
                         self.bot.log("[BOSS] Thẻ rồng cuối vừa tối -> nhả nút Triệu Hồi ngay (tránh hồi sinh)!")
                         break
             finally:
                 _pg.mouseUp(sx, sy, button="left")
         else:
-            # Chế độ ADB ngầm: giữ nhịp nhanh 1.1s khi còn nhiều rồng, tự giảm xuống 0.32s khi gần tới con cuối
-            # và DỪNG NGAY LẬP TỨC ngay nhịp đầu tiên thấy thẻ rồng cuối tối (không giữ thêm!)
-            while (time.monotonic() - hold_start) < 55.0 and not self.bot.should_stop():
-                scr_pre, r_pre = self.bot.vision.capture_window()
-                if self._find_ui("btn_boss_quay_ve.png", scr_pre, r_pre, threshold=0.68) is not None:
-                    self._click_ui_or_rel("btn_boss_quay_ve.png", REL_QUAY_VE, scr_pre, r_pre, threshold=0.68, post_delay=1.3)
-                    return True
-                if self._find_ui("btn_boss_tham_chien.png", scr_pre, r_pre, threshold=0.72) is not None:
-                    return True
-                last_dark, near_end, _ = inspect_top_dragon_slots(scr_pre)
-                if last_dark:
-                    self.bot.log("[BOSS] Thẻ rồng cuối đã tối -> dừng Triệu Hồi ngay (không bấm hồi sinh)!")
-                    break
-                # Giữ 0.32s khi gần tới con cuối để không bị lố sang hồi sinh; giữ 1.15s khi đang thả giữa chừng
-                burst_sec = 0.32 if near_end else 1.15
-                self.bot.input.hold_press(sx, sy, duration=burst_sec, stop_check=self.bot.should_stop)
+            # Chế độ ADB ngầm: ưu tiên GIỮ LIÊN TỤC 100% KHÔNG NHẢ (motionevent / sendevent),
+            # vừa giữ vừa quét màn hình mỗi 0.16s -> nhả NGAY LẬP TỨC khi thẻ rồng cuối tối!
+            hold_mode = ""
+            if hasattr(self.bot.input.adb, "touch_down"):
+                hold_mode = self.bot.input.adb.touch_down(
+                    self.bot.input.adb_serial, sx, sy, screen_w=rect.width, screen_h=rect.height
+                )
+            if hold_mode:
+                self.bot.log(f"[BOSS] Đang nhấn giữ liên tục nút Triệu Hồi ({hold_mode}, không nhả cho đến khi thẻ cuối tối)...")
+                try:
+                    while (time.monotonic() - hold_start) < 55.0 and not self.bot.should_stop():
+                        self.bot.input.sleep_interruptible(0.16, self.bot.should_stop)
+                        scr, r = self.bot.vision.capture_window()
+                        if self._find_ui("btn_boss_quay_ve.png", scr, r, threshold=0.68) is not None:
+                            break
+                        if self._find_ui("btn_boss_tham_chien.png", scr, r, threshold=0.72) is not None:
+                            break
+                        # Bỏ qua 1.4s đầu (lúc chữ BẮT ĐẦU đang mờ dần) để không dừng nhầm sớm
+                        if (time.monotonic() - hold_start) < 1.4:
+                            continue
+                        last_dark, _, last_bs = inspect_top_dragon_slots(scr)
+                        if last_dark:
+                            self.bot.log(f"[BOSS] Thẻ rồng cuối vừa tối (bs={last_bs:.2f}) -> nhả nút Triệu Hồi ngay!")
+                            break
+                finally:
+                    self.bot.input.adb.touch_up(self.bot.input.adb_serial, hold_mode, sx, sy)
+            else:
+                # Dự phòng nếu giả lập chặn cả motionevent lẫn sendevent: giữ từng nhịp dài 3.2s
+                while (time.monotonic() - hold_start) < 55.0 and not self.bot.should_stop():
+                    scr_pre, r_pre = self.bot.vision.capture_window()
+                    if self._find_ui("btn_boss_quay_ve.png", scr_pre, r_pre, threshold=0.68) is not None:
+                        if not test_mode:
+                            self._click_ui_or_rel("btn_boss_quay_ve.png", REL_QUAY_VE, scr_pre, r_pre, threshold=0.68, post_delay=1.3)
+                        return True
+                    if self._find_ui("btn_boss_tham_chien.png", scr_pre, r_pre, threshold=0.72) is not None:
+                        return True
+                    last_dark, near_end, _ = inspect_top_dragon_slots(scr_pre)
+                    if last_dark and (time.monotonic() - hold_start) >= 1.4:
+                        self.bot.log("[BOSS] Thẻ rồng cuối đã tối -> dừng Triệu Hồi ngay (không bấm hồi sinh)!")
+                        break
+                    burst_sec = 0.45 if near_end else 3.2
+                    self.bot.input.hold_press(sx, sy, duration=burst_sec, stop_check=self.bot.should_stop)
 
         # 3. Đợi hết trận (Boss tối đa ~78s; Test Viễn Chinh tối đa 120s), tự tung skill khi năng lượng >= 100
         max_battle_sec = 120.0 if test_mode else 78.0
