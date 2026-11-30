@@ -1905,7 +1905,7 @@ class DaoRongStudioV10(ctk.CTk):
             shared_yolo=self.shared_yolo,
         )
         self._battle_test_bot = test_bot
-        self._switch_tab("control")
+        self._show_page("dashboard")
 
         def _worker():
             try:
