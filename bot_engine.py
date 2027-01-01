@@ -632,6 +632,8 @@ class DaoRongBot:
         threshold: Optional[float] = None,
         retries: int = 2,
         post_delay: Optional[float] = None,
+        *,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Optional[MatchResult]:
         path = self._ui(filename)
         if not path.is_file():
@@ -640,18 +642,22 @@ class DaoRongBot:
 
         thr = self._conf("button", 0.76) if threshold is None else threshold
         wait_sec = self._timing("ui_wait_timeout", 8.0) if timeout is None else timeout
+        should_cancel = cancel_check or self.should_stop
+        search_options = {}
+        if filename in {"btn_dust.png", "btn_dust_confirm.png"} and self.vision.is_adb_mode:
+            search_options["compare_scales"] = True
 
         for attempt in range(1, retries + 1):
-            if not self.wait_if_paused():
+            if not self.wait_if_paused() or should_cancel():
                 return None
             res = self.vision.wait_for_template(
-                path, timeout=wait_sec, threshold=thr, stop_check=self.should_stop
+                path, timeout=wait_sec, threshold=thr, stop_check=should_cancel, **search_options
             )
             if res.found:
-                if self.should_stop():
+                if should_cancel():
                     return None
-                self.input.click(res.x, res.y, post_delay=post_delay, stop_check=self.should_stop)
-                return None if self.should_stop() else res
+                self.input.click(res.x, res.y, post_delay=post_delay, stop_check=should_cancel)
+                return None if should_cancel() else res
             if attempt < retries:
                 self.log(
                     f"[THỬ LẠI] Chưa thấy '{filename}' (max={res.score:.2f} / {thr:.2f}), thử lần {attempt + 1}..."
@@ -660,7 +666,6 @@ class DaoRongBot:
 
     # ------------------------------------------------------------------
     # Bước 1: Mở bảng Lai Rồng (Chống rồng bay che trứng)
-    # ------------------------------------------------------------------
     def _read_resource_ratio(
         self, screen: np.ndarray, rect: WindowRect, roi_rel: List[float]
     ) -> Optional[Tuple[int, int]]:
@@ -2163,7 +2168,7 @@ class DaoRongBot:
                 and self._dust_sprite_similarity(selected.card_image, image_now) >= 0.75
             )
             # Ô xem trước có thể che thẻ hoặc số sao. Khi đó cần ảnh mới khớp đặc trưng chặt hơn.
-            if not card_visible and (not changed or shape < 0.85):
+            if not card_visible and (selected.stars is not None or not changed or shape < 0.85):
                 reason = "thẻ không còn đọc được trong danh sách và ô Xem Trước chưa đủ rõ"
                 continue
             if card_visible:
@@ -2172,7 +2177,7 @@ class DaoRongBot:
                     break
                 if selected.stars is not None:
                     stars_now = self._read_card_star(screen, rect, card.x, card.y, card.w, card.h)
-                    if stars_now is not None and stars_now != selected.stars:
+                    if stars_now != selected.stars:
                         reason = f"số sao sau khi chọn khác thẻ dự kiến ({stars_now}★)"
                         continue
             return not self._dust_interrupted()

@@ -13,6 +13,7 @@ from typing import Iterator
 import ctypes
 import sys
 import time
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -154,7 +155,17 @@ class VisionEngine:
         self._template_cache: Dict[str, Tuple[float, np.ndarray]] = {}
         self._scaled_cache: Dict[Tuple[str, int, int], np.ndarray] = {}
         self._confirmed_scales: Dict[Tuple[str, int, int], float] = {}
-        self._sct = mss.mss() if mss is not None else None
+        self._capture_local = threading.local()
+
+    @property
+    def _sct(self):
+        """Keep Windows capture handles on their owning thread, never on ADB."""
+        if mss is None or self.is_adb_mode:
+            return None
+        if not hasattr(self._capture_local, "session"):
+            factory = getattr(mss, "MSS", None) or mss.mss
+            self._capture_local.session = factory()
+        return self._capture_local.session
 
     @property
     def is_adb_mode(self) -> bool:
@@ -554,13 +565,16 @@ class VisionEngine:
         poll_interval: float = 0.12,
         roi_rel: Optional[List[float]] = None,
         stop_check=None,
+        *,
+        compare_scales: bool = False,
     ) -> MatchResult:
         deadline = time.monotonic() + timeout
         last = MatchResult(found=False, name=Path(template_path).stem)
+        scale_options = {"compare_scales": True} if compare_scales else {}
         while time.monotonic() < deadline:
             if stop_check and stop_check():
                 return MatchResult(found=False, name=last.name)
-            res = self.find_template(template_path, threshold=threshold, roi_rel=roi_rel)
+            res = self.find_template(template_path, threshold=threshold, roi_rel=roi_rel, **scale_options)
             if res.found:
                 return res
             last = res
