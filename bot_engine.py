@@ -13,7 +13,6 @@ Nâng cấp v3.0:
 
 from __future__ import annotations
 
-import gc
 import threading
 import time
 from dataclasses import dataclass, field
@@ -23,6 +22,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from carousel import CarouselEdgeTracker, ParentCarousel
+from parent_cards import (
+    ParentCard, find_parent_cards, has_parent_star, has_visible_parent_star,
+    parent_star_digits, parent_tile_was_emptied, terminal_gap,
+)
+from ocr_engine import parse_rule_string
+from smart_ai import TrainingDatasetCollector
 from actions import InputController
 try:
     from boss_engine import AutoBossRunner
@@ -44,17 +50,10 @@ from updater import CURRENT_VERSION
 from vision import MatchResult, VisionEngine, WindowRect, compute_frame_diff, compute_frame_similarity, imread_unicode
 
 
-def _trim_memory() -> None:
-    """Dọn rác Python và trả trang RAM rảnh về Windows (EmptyWorkingSet) an toàn."""
-    gc.collect()
-    try:
-        import os as _os
-        if _os.name == "nt":
-            import ctypes as _ct
-            h = _ct.windll.kernel32.GetCurrentProcess()
-            _ct.windll.psapi.EmptyWorkingSet(h)
-    except Exception:
-        pass
+def dust_limit(config, rarity):
+    """An explicit zero permits every star count in the selected rarity."""
+    limits = config.get("dust_max_star_by_rarity") or {}
+    return int(limits.get(rarity, config.get("dust_max_star", 0)) or 0)
 
 
 class BotState(str, Enum):
@@ -100,7 +99,18 @@ SPEED_MULTIPLIERS = {
 }
 
 
+@dataclass
+class PendingDust:
+    card: MatchResult
+    rect: WindowRect
+    card_image: np.ndarray
+    stars: Optional[int]
+    session_sample_index: Optional[int]
+
+
 class DaoRongBot:
+    DUST_PREVIEW_ROI = [0.27, 0.25, 0.41, 0.45]
+
     def __init__(
         self,
         base_dir: Path,
@@ -187,12 +197,16 @@ class DaoRongBot:
         self.rare_saver = RareMomentSaver(self.base_dir / "lich_su_rong_quy")
         self._next_break_ts = 0.0
         self.boss_runner = AutoBossRunner(self) if AutoBossRunner is not None else None
-        # Sổ Tay Rồng Vừa Lai: lưu {(Độ hiếm, Số sao): số con vừa cất chờ hóa bụi} -> 0% hóa bụi nhầm rồng cũ!
+        # Sổ phiên đối chiếu độ hiếm, sao và màu. Không có ID riêng của từng con.
         self._session_dust_ledger: Dict[Tuple[str, int], int] = {}
         self._wd_last_frame = None
         self._wd_last_change_ts = 0.0
         self.dir_memory = PairDirectionMemory()
-        self._parent_slot_hists: Dict[str, np.ndarray] = {}
+        self._pending_bless_keep = False
+        self._session_dust_sprites: Dict[Tuple[str, int], List[np.ndarray]] = {}
+        self._pending_dust: Optional[PendingDust] = None
+        self.dataset_collector = TrainingDatasetCollector(self.base_dir / "ai_dataset")
+        self._verified_parent_slots = {}
         self.yolo = shared_yolo if shared_yolo is not None else YoloLevel2Vision(self.base_dir / "models")
         self.notifier = AlertNotifier(
             discord_webhook=config.get("discord_webhook", ""),
@@ -289,6 +303,8 @@ class DaoRongBot:
         Tự biết game đang mở bảng nào (Kết quả lai / Chọn bố mẹ / Đầy túi / Hóa Bụi / Tẩy Tủy /
         Bảng phụ chạm nhầm rồng / Ngoài đảo) để Tiếp tục đúng bước hoặc Chạy lại từ đầu mượt mà.
         """
+        if self._pending_dust is not None:
+            return BotState.DUST_MATERIALS
         screen, rect = self.vision.capture_window()
 
         # 1. Thông báo đầy túi
@@ -304,15 +320,19 @@ class DaoRongBot:
         # 2. Đang hiện bảng kết quả lai (có nút Cất / Bán / Chúc phúc) -> Xử lý ngay, không bỏ lỡ con vừa lai!
         btn_thr = min(0.72, self._conf("button", 0.76))
         found_btns: Dict[str, Tuple[int, int]] = {}
-        for bname in ("btn_keep.png", "btn_sell.png", "btn_bless.png"):
+        result_buttons = ["btn_keep.png", "btn_sell.png", "btn_bless.png"]
+        if getattr(self, "_pending_bless_keep", False):
+            result_buttons.append("btn_keep_after_bless.png")
+        for bname in result_buttons:
             bp = self._ui(bname)
             if bp.is_file():
                 m = self.vision.find_template(bp, threshold=btn_thr, screen_bgr=screen, rect=rect)
                 if m.found:
                     found_btns[bname] = (m.x, m.y)
-        if len(found_btns) >= 2 or "btn_keep.png" in found_btns:
+        if len(found_btns) >= 2 or "btn_keep.png" in found_btns or "btn_keep_after_bless.png" in found_btns:
             self._cached_result_btns = found_btns
             self._cached_result_frame = (screen, rect)
+            self._pre_identified = None
             self.log("[NHẬN DIỆN MÀN HÌNH] Đang ở bảng Kết Quả Lai -> Nhận diện & xử lý rồng ngay!")
             return BotState.CLASSIFY_AND_ACT
 
@@ -897,396 +917,318 @@ class DaoRongBot:
         cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
         return hist
 
-    def _verify_both_slots_bijection(
-        self, screen: np.ndarray, p1_path: Path, p2_path: Path
-    ) -> Tuple[bool, List[int]]:
-        """
-        Kiểm chứng 1-1 hai ô bố mẹ phía trên với đúng cặp (p1, p2):
-        - Nếu chưa có đủ cả 2 mẫu màu -> trả về (False, [1, 2]) để gỡ ra chọn chuẩn từ thanh dưới.
-        - Nếu 2 ô trên có hình dáng giống hệt nhau (cùng 1 con A ở cả 2 ô!) -> gỡ ô 2!
-        - Nếu đã có đủ (h1, h2) -> kiểm tra ghép cặp 1-1 màu sắc từng ô.
-        """
-        h1 = self._parent_slot_hists.get(p1_path.name)
-        h2 = self._parent_slot_hists.get(p2_path.name)
-        if h1 is None or h2 is None:
-            return False, [1, 2]
-        sc1 = self._slot_crop_upper(screen, 1, self.vision.is_adb_mode)
-        sc2 = self._slot_crop_upper(screen, 2, self.vision.is_adb_mode)
-        hu1 = self._dragon_hsv_hist(sc1)
-        hu2 = self._dragon_hsv_hist(sc2)
-        if hu1 is None or hu2 is None:
-            return False, [1, 2]
+    @staticmethod
+    def _parent_slot_shape(slot: np.ndarray) -> Optional[np.ndarray]:
+        """Lấy phần lõi có hình rồng, giữ chi tiết màu kể cả khi ảnh xám tối."""
+        h, w = slot.shape[:2]
+        core = slot[int(h * 0.18):int(h * 0.85), int(w * 0.18):int(w * 0.82)]
+        if core.size == 0:
+            return None
+        normalized = cv2.resize(core, (48, 64), interpolation=cv2.INTER_AREA)
+        normalized = cv2.GaussianBlur(normalized, (3, 3), 0)
+        _, channel_std = cv2.meanStdDev(normalized)
+        return normalized if float(channel_std.max()) >= 3.0 else None
 
-        # Chống trùng lặp 2 ô cùng 1 con A (kể cả khi A & B gần màu nhau!)
-        if p1_path.name != p2_path.name and sc1.shape == sc2.shape:
-            # Cắt phần lõi bên trong (bỏ viền lá ngoài cùng) để so hình dáng rồng ở 2 ô
-            sh, sw = sc1.shape[:2]
-            c1 = sc1[int(sh * 0.18):int(sh * 0.85), int(sw * 0.18):int(sw * 0.82)]
-            c2 = sc2[int(sh * 0.18):int(sh * 0.85), int(sw * 0.18):int(sw * 0.82)]
-            if compute_frame_similarity(c1, c2) >= 0.82:
-                return False, [2]
-
-        s11 = float(cv2.compareHist(hu1, h1, cv2.HISTCMP_CORREL))
-        s12 = float(cv2.compareHist(hu1, h2, cv2.HISTCMP_CORREL))
-        s21 = float(cv2.compareHist(hu2, h1, cv2.HISTCMP_CORREL))
-        s22 = float(cv2.compareHist(hu2, h2, cv2.HISTCMP_CORREL))
-
-        if min(s11, s22) >= min(s12, s21):
-            bad = ([1] if s11 < 0.74 else []) + ([2] if s22 < 0.74 else [])
+    def _parent_carousel(self, screen: np.ndarray, rect: WindowRect) -> Optional[ParentCarousel]:
+        button = self.vision.find_template(
+            self._ui("btn_start_breed.png"), threshold=0.66, roi_rel=[0.38, 0.47, 0.59, 0.65],
+            screen_bgr=screen, rect=rect, compare_scales=True,
+        )
+        if button.found and button.w > 0:
+            scale = button.w / 144.0
+            x, y = button.x - rect.left, button.y - rect.top
+            viewport = (
+                round(x - 374 * scale), round(y + 61 * scale),
+                round(x + 73 * scale), round(y + 174 * scale),
+            )
         else:
-            bad = ([1] if s12 < 0.74 else []) + ([2] if s21 < 0.74 else [])
-        return (len(bad) == 0), bad
+            configured = self._drag_cfg("bottom_bar_roi", [0.15, 0.62, 0.61, 0.89])
+            x1, y1, x2, y2 = rect.roi_rel_to_local_px(configured)
+            if 3.55 <= (x2 - x1) / max(1, y2 - y1) <= 4.45:
+                viewport = (x1, y1, x2, y2)
+            elif self.vision.is_adb_mode and 1.72 <= rect.width / max(1, rect.height) <= 1.84:
+                # ADB frames contain the game alone, without window chrome.
+                viewport = rect.roi_rel_to_local_px([253 / 1280, 475 / 720, 700 / 1280, 588 / 720])
+            elif rect.found_window and "ldplayer" in rect.title.lower():
+                title_height = round(rect.height * 0.045)
+                game_height = rect.height - title_height
+                game_width = min(rect.width, round(game_height * 16 / 9))
+                viewport = (
+                    round(game_width * 253 / 1280), title_height + round(game_height * 475 / 720),
+                    round(game_width * 700 / 1280), title_height + round(game_height * 588 / 720),
+                )
+            else:
+                return None
+        left, top, right, bottom = viewport
+        if left < 0 or top < 0 or right > screen.shape[1] or bottom > screen.shape[0] or right - left < 96:
+            return None
+        return ParentCarousel(viewport, round((right - left) / 4))
 
-    def _detect_bottom_bar_edge_gap(
-        self, scr: np.ndarray, rect: WindowRect, side: str
-    ) -> Tuple[bool, float, float, float]:
-        """
-        Nhận diện khoảng trống nền xanh đậm ở mép trái (đầu thanh rồng) hoặc mép phải (cuối thanh rồng).
-        - Mép trái (side='left'): vùng [0.195, 0.690, 0.242, 0.830] trên khung game 1280x720.
-        - Mép phải (side='right'): vùng [0.485, 0.690, 0.535, 0.830] trên khung game 1280x720.
-        Trả về: (is_empty_gap, bright_frac, sat_frac, lap_var).
-        """
-        if scr is None or scr.size == 0:
-            return False, 1.0, 1.0, 9999.0
-        base_roi = [0.195, 0.690, 0.242, 0.830] if side == "left" else [0.485, 0.690, 0.535, 0.830]
-        adj_roi = self.vision.adjust_rel_roi(base_roi, rect) if hasattr(self.vision, "adjust_rel_roi") else base_roi
-        patch, _, _ = self.vision.crop_roi(scr, rect, adj_roi)
-        if patch is None or patch.size == 0 or patch.shape[0] < 10 or patch.shape[1] < 10:
-            return False, 1.0, 1.0, 9999.0
-        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        bright_frac = float((hsv[:, :, 2] > 115).mean())
-        sat_frac = float((hsv[:, :, 1] > 125).mean())
-        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
-        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        is_gap = (bright_frac < 0.12) and (sat_frac < 0.13) and (lap_var < 260.0)
-        return is_gap, bright_frac, sat_frac, lap_var
+    def _parent_slot_matches(self, screen: np.ndarray, slot: int, previous: np.ndarray) -> bool:
+        current = self._parent_slot_shape(self._slot_crop_upper(screen, slot, self.vision.is_adb_mode))
+        if current is None or compute_frame_similarity(previous, current) < 0.83:
+            return False
+        sprite = (previous.max(axis=2) >= 105) | (current.max(axis=2) >= 105)
+        difference = cv2.absdiff(previous, current)
+        return float(difference[sprite].mean() if sprite.any() else difference.mean()) <= 18.0
+
+    def _selected_pair_still_present(self, screen: np.ndarray, rect: WindowRect) -> bool:
+        return (
+            len(self._verified_parent_slots) == 2
+            and self._count_empty_parent_slots(screen, rect) == (False, False)
+            and all(self._parent_slot_matches(screen, slot, shape) for slot, shape in self._verified_parent_slots.items())
+        )
 
     def _select_parents_dual_fast(self, p1_path: Path, p2_path: Path) -> bool:
-        """
-        Chọn 2 rồng bố mẹ CHUẨN XÁC (Winner-Takes-All + Patch-Gone + HSV Color Guard):
-        1. Chấm điểm TẤT CẢ rồng đang cần trên cùng khung hình: con nào khớp cao hơn được quyền nhận thẻ đó
-           (tuyệt đối không để Rồng 1 cướp nhầm thẻ của Rồng 2 khi cả hai cùng họ Hai Đầu!).
-        2. Dùng ngưỡng 0.83 (rồng đúng luôn đạt 0.88-1.00; rồng khác họ chỉ ~0.75-0.80).
-        3. Kiểm chứng tại ĐÚNG ô vừa bấm (không quét cả thanh dưới gây gỡ nhầm rồng đúng).
-        4. Kéo quãng chuẩn ~2.2 thẻ/nhịp (0.48 -> 0.24 trong 0.42s) để đi hết thanh rồng dài mà không bỏ sót.
-        """
-        roi = self._drag_cfg("bottom_bar_roi", [0.15, 0.62, 0.61, 0.89])
-        rx1, ry1, rx2, ry2 = float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3])
-        mid_y = (ry1 + ry2) / 2.0
-        # Quãng kéo ~3.55 thẻ (0.505 -> 0.195) kèm kéo chậm triệt tiêu quán tính để 4 thẻ kế tiếp nằm ngay ngắn
-        raw_s = self._drag_cfg("bottom_drag_start", [0.505, mid_y])
-        raw_e = self._drag_cfg("bottom_drag_end", [0.195, mid_y])
-        def _clamp_pt(pt):
-            return [
-                max(rx1 + 0.01, min(rx2 - 0.01, float(pt[0]))),
-                max(ry1 + 0.01, min(ry2 - 0.01, float(pt[1]))),
-            ]
-        start_rel = _clamp_pt(raw_s)
-        end_rel = _clamp_pt(raw_e)
-        # Kiểm tra độ rộng vùng vuốt (chỉ chặn thao tác vuốt sau khi đã quét các thẻ đang hiện sẵn!)
-        can_swipe = True
-        if abs(start_rel[0] - end_rel[0]) < 0.05:
-            if (rx2 - rx1) >= 0.06:
-                pad = min(0.02, (rx2 - rx1) * 0.15)
-                start_rel[0] = rx2 - pad
-                end_rel[0] = rx1 + pad
+        """Select from complete cards and verify each source tile before authorizing breeding."""
+        self._verified_parent_slots.clear()
+        if self.should_stop():
+            return False
+        frame, rect = self.vision.capture_window()
+        carousel = self._parent_carousel(frame, rect)
+        if carousel is None:
+            self.log("[THANH RỒNG] Chưa xác định được vị trí thanh thẻ trên màn hình.")
+            return False
+
+        is_adb = self.vision.is_adb_mode
+        settle = 0.23 * self._spd
+        view_left, view_top, view_right, view_bottom = carousel.viewport
+        row = np.s_[view_top:view_bottom, view_left:view_right]
+        empty = self._count_empty_parent_slots(frame, rect)
+
+        # A pre-filled upper slot has no star label and no source tile tied to this run.
+        for slot, is_empty in enumerate(empty, 1):
+            if not is_empty:
+                self._click_upper_slot(rect, slot)
+        if empty != (True, True):
+            for _ in range(4):
+                if not self.input.sleep_interruptible(0.10, self.should_stop):
+                    return False
+                frame, current_rect = self.vision.capture_window()
+                if current_rect != rect:
+                    return False
+                if self._count_empty_parent_slots(frame, rect) == (True, True):
+                    break
             else:
-                can_swipe = False
-        full_limit = max(1, int(self._drag_cfg("max_parent_scrolls", 40)))
-        if self.vision.is_adb_mode:
-            # Kéo cực êm giữ vận tốc <= 205 px/s (không bị rút ngắn khi chọn tốc độ Nhanh) để triệt tiêu quán tính trôi trên Android ScrollView
-            drag_dur = 1.55
-            hold_end = 0.10
-            settle = max(0.55, 0.55 * self._spd)
-        else:
-            drag_dur = 0.65 * self._spd
-            hold_end = 0.18
-            settle = 0.35 * self._spd
-        thr = 0.79 if self.vision.is_adb_mode else max(0.82, self._conf("dragon", 0.75))
-
-        scr0, rect0 = self.vision.capture_window()
-        if self._check_bag_full(scr0, rect0):
-            return False
-        l_emp0, r_emp0 = self._count_empty_parent_slots(scr0, rect0)
-        slots_needed = int(l_emp0) + int(r_emp0)
-        if slots_needed == 0:
-            ok_pair, bad_slots = self._verify_both_slots_bijection(scr0, p1_path, p2_path)
-            if ok_pair:
-                self.log("⚡ [CHỌN RỒNG] Đã xác minh đúng cả 2 bố mẹ trên ô -> Bấm Lai Rồng ngay!")
-                return True
-            self.log(f"⚠️ [KIỂM CHỨNG] Cần xác minh lại ô bố mẹ {bad_slots} -> Gỡ ra chọn chuẩn từ thanh dưới!")
-            for s_idx in bad_slots:
-                self._click_upper_slot(rect0, s_idx)
-            scr0, rect0 = self.vision.capture_window()
-            l_emp0, r_emp0 = self._count_empty_parent_slots(scr0, rect0)
-            slots_needed = int(l_emp0) + int(r_emp0)
-            if slots_needed == 0:
-                self.log("⚠️ [KIỂM CHỨNG] Gỡ ô bố mẹ không làm ô trống đi -> Dừng bấm Lai để tránh lai sai cặp!")
+                self.log("[CHỌN RỒNG] Không xác nhận được hai ô bố mẹ đã trống.")
                 return False
 
-        # Theo dõi danh tính từng ô đã xác minh: chỉ bấm Lai khi ĐỦ CẢ 2 ô được xác minh thuộc {p1, p2}!
-        verified_slots: Dict[int, str] = {}
-        if slots_needed == 0:
-            # Đã qua _verify_both_slots_bijection == True ở trên
-            verified_slots = {1: p1_path.name, 2: p2_path.name}
-        elif slots_needed == 1:
-            # Còn 1 ô đã có sẵn rồng từ trước -> chỉ giữ nếu xác minh được đúng bằng bảng màu, nếu không gỡ nốt!
-            occupied_idx = 2 if l_emp0 else 1
-            h1 = self._parent_slot_hists.get(p1_path.name)
-            h2 = self._parent_slot_hists.get(p2_path.name)
-            hu = self._dragon_hsv_hist(self._slot_crop_upper(scr0, occupied_idx, self.vision.is_adb_mode))
-            matched_pre = None
-            if hu is not None:
-                s1 = float(cv2.compareHist(hu, h1, cv2.HISTCMP_CORREL)) if h1 is not None else 0.0
-                s2 = float(cv2.compareHist(hu, h2, cv2.HISTCMP_CORREL)) if h2 is not None else 0.0
-                if max(s1, s2) >= 0.74:
-                    matched_pre = p1_path.name if s1 >= s2 else p2_path.name
-            if matched_pre is not None:
-                verified_slots[occupied_idx] = matched_pre
-            else:
-                self.log(f"⚠️ [KIỂM CHỨNG] Ô {occupied_idx} đang có rồng chưa xác minh -> Bấm gỡ ra để chọn lại đủ cặp!")
-                self._click_upper_slot(rect0, occupied_idx)
-                scr0, rect0 = self.vision.capture_window()
-                l_emp0, r_emp0 = self._count_empty_parent_slots(scr0, rect0)
-                slots_needed = int(l_emp0) + int(r_emp0)
-                if slots_needed < 2:
-                    self.log("⚠️ [KIỂM CHỨNG] Không gỡ trống được ô còn lại -> Dừng để tránh lai sai cặp!")
-                    return False
-
-        need: List[Tuple[str, Path]] = []
-        if p1_path.name not in verified_slots.values():
-            need.append(("Rồng 1", p1_path))
-        if p2_path.name not in verified_slots.values():
-            need.append(("Rồng 2", p2_path))
-        best_seen: Dict[str, float] = {"Rồng 1": 0.0, "Rồng 2": 0.0}
-        picked_count = len(verified_slots)
-
-        def _card_patch(scr: np.ndarray, rct: WindowRect, cx: int, cy: int) -> np.ndarray:
-            lx, ly = cx - rct.left, cy - rct.top
-            pw, ph = max(24, int(rct.width * 0.04)), max(24, int(rct.height * 0.06))
-            y1, y2 = max(0, ly - ph), min(scr.shape[0], ly + ph)
-            x1, x2 = max(0, lx - pw), min(scr.shape[1], lx + pw)
-            return scr[y1:y2, x1:x2].copy()
-
-        def _try_pick_visible(scr: np.ndarray, rct: WindowRect) -> Tuple[np.ndarray, WindowRect]:
-            nonlocal need, picked_count
-            cur_scr, cur_rct = scr, rct
-            # Lặp tối đa 3 lần để bắt trọn cả 2 rồng bố mẹ nếu nằm cạnh nhau (hoặc rồng 2 vừa trượt vào chỗ trống sau khi chọn rồng 1)!
-            for _pick_round in range(3):
-                if picked_count >= 2 or not need:
-                    need.clear()
-                    break
-
-                # Chấm điểm TẤT CẢ rồng đang cần trên cùng khung hình hiện tại (Winner-Takes-All!)
-                candidates = []
-                for label, pp in need:
-                    res = self.vision.find_template(pp, threshold=thr, roi_rel=roi, screen_bgr=cur_scr, rect=cur_rct)
-                    if res.score > best_seen[label]:
-                        best_seen[label] = res.score
-                    if res.found:
-                        rel_x = (res.x - cur_rct.left) / max(1, cur_rct.width)
-                        min_rx, max_rx = max(0.05, float(roi[0]) - 0.02), min(0.95, float(roi[2]) + 0.02)
-                        if min_rx <= rel_x <= max_rx:
-                            candidates.append((res.score, label, pp, res))
-
-                if not candidates:
-                    break
-
-                # Chọn ứng viên có điểm khớp CAO NHẤT (tránh Rồng 1 cướp thẻ của Rồng 2!)
-                candidates.sort(key=lambda c: c[0], reverse=True)
-                _, label, pp, res = candidates[0]
-
-                l_before, r_before = self._count_empty_parent_slots(cur_scr, cur_rct)
-                patch_before = _card_patch(cur_scr, cur_rct, res.x, res.y)
-                self.log(f"⚡ [CHỌN RỒNG] Thấy {label} ({pp.stem}, {res.score:.2f}) -> Click ngay.")
-                self.input.click(res.x, res.y, post_delay=0.14 * self._spd, stop_check=self.should_stop)
-
-                # Chụp lại có giới hạn (tối đa 3 nhịp) để đợi ảnh ADB cập nhật kịp ô bố mẹ sau cú chạm!
-                entered_slot = 0
-                chk_scr, chk_rct = cur_scr, cur_rct
-                l_after, r_after = l_before, r_before
-                patch_after = patch_before
-                for _poll in range(3):
-                    if self.should_stop():
-                        break
-                    chk_scr, chk_rct = self.vision.capture_window()
-                    l_after, r_after = self._count_empty_parent_slots(chk_scr, chk_rct)
-                    patch_after = _card_patch(chk_scr, chk_rct, res.x, res.y)
-                    entered_slot = 1 if (l_before and not l_after) else (2 if (r_before and not r_after) else 0)
-                    if entered_slot in (1, 2):
-                        break
-                    self.input.sleep_interruptible(0.16 * self._spd, self.should_stop)
-                cur_scr, cur_rct = chk_scr, chk_rct
-                patch_changed = compute_frame_diff(patch_before, patch_after) > 5.0
-
-                if entered_slot in (1, 2):
-                    wrong_by_color = False
-                    s_crop = self._slot_crop_upper(cur_scr, entered_slot, self.vision.is_adb_mode)
-                    h_cur = self._dragon_hsv_hist(s_crop)
-                    if h_cur is not None:
-                        known_h = self._parent_slot_hists.get(pp.name)
-                        if known_h is not None:
-                            sim = float(cv2.compareHist(h_cur, known_h, cv2.HISTCMP_CORREL))
-                            if sim < 0.74:
-                                wrong_by_color = True
-                                self.log(f"⚠️ [KIỂM CHỨNG MÀU] Ô {entered_slot} khác màu {label} (khớp={sim:.2f}) -> Tự gỡ ra chọn lại!")
-                                self._click_upper_slot(cur_rct, entered_slot)
-                                cur_scr, cur_rct = self.vision.capture_window()
-                                l_after, r_after = self._count_empty_parent_slots(cur_scr, cur_rct)
-                        elif res.score >= 0.86 and patch_changed:
-                            self._parent_slot_hists[pp.name] = h_cur
-
-                    if not wrong_by_color:
-                        verified_slots[entered_slot] = pp.name
-                        need = [(lb, p) for lb, p in need if lb != label]
-                        picked_count = len(verified_slots)
-                        if need and not self.should_stop():
-                            # Đợi thanh rồng trượt ổn định sau khi rút 1 con lên ô để bắt ngay con thứ 2 nếu nằm sát bên!
-                            self.input.sleep_interruptible(max(0.24, 0.28 * self._spd), self.should_stop)
-                            cur_scr, cur_rct = self.vision.capture_window()
-                elif not patch_changed:
-                    # Click không ăn -> thử lại 1 nhịp
-                    break
-            return cur_scr, cur_rct
-
-        def _confirm_final_slots(cur_s: np.ndarray, cur_r: WindowRect) -> bool:
-            if need or set(verified_slots.values()) != {p1_path.name, p2_path.name}:
+        remaining = {}
+        for index, path in enumerate((p1_path, p2_path), 1):
+            stars = self.config.get(f"selected_parent_{index}_stars")
+            if stars is not None and (type(stars) is not int or not 1 <= stars <= 99):
+                self.log(f"[CHỌN RỒNG] Số sao rồng {index} không hợp lệ.")
                 return False
-            ok_pair, bad_slots = self._verify_both_slots_bijection(cur_s, p1_path, p2_path)
-            if ok_pair:
-                return True
-            if self._parent_slot_hists.get(p1_path.name) is not None and self._parent_slot_hists.get(p2_path.name) is not None:
-                for s_idx in bad_slots:
-                    self._click_upper_slot(cur_r, s_idx)
-                    verified_slots.pop(s_idx, None)
-                return False
-            return True
+            if stars is None:
+                sample = imread_unicode(path)
+                if sample is not None and 0.87 <= sample.shape[1] / sample.shape[0] <= 1.14 and has_parent_star(sample):
+                    stars = self.text_matcher.read_parent_stars(parent_star_digits(sample))
+            remaining[index] = (path, stars)
 
-        prev_scr, prev_rect = _try_pick_visible(scr0, rect0)
-        if picked_count >= 2 and not need:
-            if _confirm_final_slots(prev_scr, prev_rect):
-                return True
-            return False
-        if not can_swipe:
-            self.log("⚠️ [THANH RỒNG] Vùng quét quá hẹp để vuốt — hãy hiệu chỉnh lại bottom_bar_roi!")
-            return False
+        best_seen = {1: 0.0, 2: 0.0}
 
-        pref_dir = self.dir_memory.preferred_direction(p1_path.name, p2_path.name)
-        if pref_dir == "left":
-            directions = [
-                ("left", "kéo sang trái (hướng nhớ)", end_rel, start_rel, full_limit),
-                ("right", "kéo ngược sang phải", start_rel, end_rel, full_limit),
-            ]
-        else:
-            directions = [
-                ("right", "kéo sang phải", start_rel, end_rel, full_limit),
-                ("left", "kéo ngược sang trái", end_rel, start_rel, full_limit),
-            ]
-
-        for dir_code, dir_name, p_from, p_to, limit in directions:
-            stuck_count = 0
-            edge_side = "right" if dir_code == "right" else "left"
-            init_gap, _, _, _ = self._detect_bottom_bar_edge_gap(prev_scr, prev_rect, edge_side)
-            edge_gap_hits = 1 if init_gap else 0
-            for step in range(1, limit + 1):
-                if picked_count >= 2 or not need:
-                    return True
-                if not self.wait_if_paused() or self._need_rescan or self._need_restart:
-                    return False
-                if self._check_bag_full(prev_scr, prev_rect):
-                    return False
-
-                before_roi, _, _ = self.vision.crop_roi(prev_scr, prev_rect, roi)
-                # Không gọi adjust_rel_point lần 2 vì tọa độ đã nằm trực tiếp trên khung game!
-                x1, y1 = prev_rect.rel_to_abs(p_from[0], p_from[1])
-                x2, y2 = prev_rect.rel_to_abs(p_to[0], p_to[1])
-                if abs(x1 - x2) < 12 and abs(y1 - y2) < 12:
-                    self.log("⚠️ [THANH RỒNG] Hai đầu vuốt quá gần nhau -> Hủy vuốt, cần hiệu chỉnh vùng quét!")
-                    return False
-                rem_lbl = " & ".join(lb for lb, _ in need)
-                self.log_tech(f"[THANH RỒNG] {dir_name} ({step}/{limit}) tìm {rem_lbl}...")
-                step_dur = max(drag_dur, abs(x2 - x1) / 205.0) if self.vision.is_adb_mode else drag_dur
-                self.input.smooth_drag(
-                    x1, y1, x2, y2, duration=step_dur, hold_end=hold_end, stop_check=self.should_stop
-                )
-                self.input.sleep_interruptible(settle, self.should_stop)
-
-                after_scr, after_rect = self.vision.capture_window()
-                after_roi, _, _ = self.vision.crop_roi(after_scr, after_rect, roi)
-                picked_before_step = picked_count
-                prev_scr, prev_rect = _try_pick_visible(after_scr, after_rect)
-                if picked_count >= 2 and not need:
-                    if _confirm_final_slots(prev_scr, prev_rect):
-                        self.dir_memory.record(p1_path.name, p2_path.name, dir_code)
-                        return True
-                    return False
-                if picked_count > picked_before_step:
-                    # Vừa chọn được 1 con nên thanh rồng tự dồn lại -> reset bộ đếm mép để tiếp tục quét hết thanh!
-                    edge_gap_hits = 0
-                    stuck_count = 0
-                    continue
-
-                bar_diff = compute_frame_diff(before_roi, after_roi)
-                has_gap, g_br, g_sat, g_lap = self._detect_bottom_bar_edge_gap(after_scr, after_rect, edge_side)
-                if has_gap:
-                    edge_gap_hits += 1
-                    self.log_tech(
-                        f"[THANH RỒNG] Thấy khoảng trống mép {'phải' if edge_side == 'right' else 'trái'} "
-                        f"({edge_gap_hits}/2 | br={g_br:.2f}, sat={g_sat:.2f}, lap={g_lap:.0f})."
-                    )
-                    if edge_gap_hits >= 2:
-                        self.log(
-                            f"⚡ [THANH RỒNG] Đã kéo hết mép {'phải' if edge_side == 'right' else 'trái'} "
-                            f"(xác nhận khoảng trống 2/2 sau {step} nhịp) -> Đổi chiều quét!"
+        def select_in_frame() -> Optional[list[ParentCard]]:
+            nonlocal frame
+            while remaining and not self.should_stop():
+                cards = find_parent_cards(frame, carousel.viewport, carousel.pitch)
+                ranked = {idx: [] for idx in remaining}
+                for card in cards:
+                    if not card.complete:
+                        continue
+                    before = card.crop(frame)
+                    if not has_parent_star(before):
+                        continue
+                    x1, y1, x2, y2 = card.bounds()
+                    relative = [(x1 + 0.1) / rect.width, (y1 + 0.1) / rect.height,
+                                (x2 + 0.1) / rect.width, (y2 + 0.1) / rect.height]
+                    read_stars = False
+                    observed_stars = None
+                    for index, (path, stars) in remaining.items():
+                        threshold = (0.79 if is_adb else 0.82) if stars is not None else 0.87
+                        match = self.vision.find_template(
+                            path, threshold=threshold, roi_rel=relative, screen_bgr=frame,
+                            rect=rect, compare_scales=True,
                         )
-                        break
-                else:
-                    edge_gap_hits = 0
+                        best_seen[index] = max(best_seen[index], match.score)
+                        if not match.found:
+                            continue
+                        if stars is not None and not read_stars:
+                            observed_stars = self.text_matcher.read_parent_stars(parent_star_digits(before))
+                            read_stars = True
+                        if stars is None or stars == observed_stars:
+                            ranked[index].append((match.score, card))
 
-                if bar_diff < 0.8:
-                    stuck_count += 1
-                    if stuck_count >= 3:
-                        self.log(f"[THANH RỒNG] Thanh rồng không dịch chuyển thêm ({stuck_count}/3) -> Đổi chiều quét.")
-                        break
-                else:
-                    stuck_count = 0
+                choices = []
+                for index, matches in ranked.items():
+                    matches.sort(key=lambda item: item[0], reverse=True)
+                    if not matches or (len(matches) > 1 and matches[0][0] - matches[1][0] < 0.04):
+                        continue
+                    score, card = matches[0]
+                    # Require a clear matching margin when both targets resemble the same tile.
+                    if any(other != index and any(tile == card and abs(other_score - score) < 0.04
+                                                 for other_score, tile in other_matches)
+                           for other, other_matches in ranked.items()):
+                        continue
+                    choices.append((remaining[index][1] is not None, score, index, card))
+                if not choices:
+                    return cards
+                _, score, index, card = max(choices, key=lambda item: item[:2])
+                path, stars = remaining[index]
+                empty_before = self._count_empty_parent_slots(frame, rect)
+                if empty_before.count(False) != len(self._verified_parent_slots):
+                    return None
+                before = card.crop(frame)
+                x = rect.left + (card.left + card.right) // 2
+                y = rect.top + card.top + round((card.bottom - card.top) * 0.57)
+                stars_label = f", {stars} sao" if stars is not None else ""
+                self.log(f"[CHỌN RỒNG] Thử rồng {index} ({path.stem}{stars_label}, khớp {score:.2f}).")
+                self.input.click(x, y, post_delay=settle, stop_check=self.should_stop)
 
-        for label, pp in need:
-            self.log(f"[CẢNH BÁO] Chưa thấy {label} ({pp.stem}) (max={best_seen[label]:.2f} / {thr:.2f}).")
+                confirmed_slot = None
+                for attempt in range(5):
+                    if self.should_stop():
+                        return None
+                    after, after_rect = self.vision.capture_window()
+                    if after_rect != rect:
+                        return None
+                    empty_after = self._count_empty_parent_slots(after, rect)
+                    filled = [slot for slot, (was_empty, is_empty) in enumerate(zip(empty_before, empty_after), 1)
+                              if was_empty and not is_empty]
+                    verified_now = None
+                    if len(filled) == 1 and parent_tile_was_emptied(before, card.crop(after)):
+                        slot = filled[0]
+                        shape = self._parent_slot_shape(self._slot_crop_upper(after, slot, is_adb))
+                        unchanged = all(not empty_after[old_slot - 1] and self._parent_slot_matches(after, old_slot, old_shape)
+                                        for old_slot, old_shape in self._verified_parent_slots.items())
+                        if shape is not None and unchanged:
+                            verified_now = (slot, shape)
+                            if (confirmed_slot is not None and confirmed_slot[0] == slot
+                                    and self._parent_slot_matches(after, slot, confirmed_slot[1])):
+                                self._verified_parent_slots[slot] = shape
+                                del remaining[index]
+                                frame = after
+                                self.log(f"[CHỌN RỒNG] Đã xác minh rồng {index}{stars_label} vào ô {slot}.")
+                                break
+                    confirmed_slot = verified_now
+                    if attempt == 4 or not self.input.sleep_interruptible(0.10, self.should_stop):
+                        self.log(f"[CHỌN RỒNG] Thẻ rồng {index} chưa trống đúng vị trí sau cú bấm. Dừng kiểm chứng.")
+                        return None
+            return [] if not remaining else None
+
+        def swipe(gesture: Tuple[int, int, int, int]) -> Tuple[bool, Optional[int]]:
+            nonlocal frame
+            x1, y1, x2, y2 = gesture
+            before = frame
+            self.input.smooth_drag(
+                rect.left + x1, rect.top + y1, rect.left + x2, rect.top + y2,
+                duration=0.42 * self._spd, hold_end=0.12, stop_check=self.should_stop,
+            )
+            if not self.input.sleep_interruptible(settle, self.should_stop):
+                return False, None
+            previous = None
+            for attempt in range(5):
+                next_frame, current_rect = self.vision.capture_window()
+                if current_rect != rect or self.should_stop():
+                    return False, None
+                # ADB can deliver an old screenshot immediately after a gesture.
+                moved = compute_frame_diff(before[row], next_frame[row]) > 1.2
+                settled = previous is not None and compute_frame_diff(previous[row], next_frame[row]) < 1.2
+                if settled and (moved or attempt >= 2):
+                    frame = next_frame
+                    return True, carousel.measure_shift(before, frame)
+                previous = next_frame
+                if attempt == 4 or not self.input.sleep_interruptible(0.10, self.should_stop):
+                    break
+            self.log("[THANH RỒNG] Chưa có ảnh ổn định sau khi vuốt.")
+            return False, None
+
+        def scan_with_nudge(*, require_geometry: bool = False) -> bool:
+            nonlocal frame
+            cards = select_in_frame()
+            if cards is None or not remaining:
+                return cards is not None
+            if not cards and require_geometry:
+                if not self.input.sleep_interruptible(settle, self.should_stop):
+                    return False
+                frame, current_rect = self.vision.capture_window()
+                if current_rect != rect:
+                    return False
+                cards = select_in_frame()
+                if cards is None or not remaining:
+                    return cards is not None
+                if not cards:
+                    self.log("[THANH RỒNG] Chưa xác định được các đường phân cách giữa thẻ.")
+                    return False
+            clipped = [
+                card for card in cards
+                if not card.complete and has_visible_parent_star(card, frame)
+            ]
+            if not clipped:
+                return True
+            card = max(clipped, key=lambda item: item.visible_width)
+            gesture = carousel.nudge_swipe(card.left, card.right)
+            if gesture is None:
+                return True
+            self.log_tech("[THANH RỒNG] Căn thẻ bị cắt ở mép trước khi quét tiếp.")
+            settled, _ = swipe(gesture)
+            return settled and select_in_frame() is not None
+
+        if not scan_with_nudge(require_geometry=True):
+            return False
+        if not remaining:
+            return self._selected_pair_still_present(frame, rect)
+        edge = CarouselEdgeTracker()
+        # A smaller swipe needs more steps to cover the same number of cards.
+        limit = max(1, int(self._drag_cfg("max_parent_scrolls", 24))) * 2
+        first = 1 if self.dir_memory.preferred_direction(p1_path.name, p2_path.name) == "left" else -1
+        for direction in (first, -first):
+            for _ in range(limit):
+                if not self.wait_if_paused() or self._check_bag_full(frame, rect):
+                    return False
+                if terminal_gap(frame, carousel.viewport, carousel.pitch, direction):
+                    break
+                gesture = carousel.page_swipe(direction)
+                if gesture is None:
+                    break
+                before_swipe = frame
+                settled, shift = swipe(gesture)
+                if not settled:
+                    return False
+                if shift is not None and not carousel.keeps_card_overlap(shift):
+                    # Undo the excess with a measured correction before scanning this page.
+                    x1, y1, _, _ = gesture
+                    dx = min(carousel.pitch, abs(shift) - carousel.pitch)
+                    corrected, correction = swipe((x1, y1, x1 - (dx if shift > 0 else -dx), y1))
+                    if not corrected or correction is None:
+                        self.log("[THANH RỒNG] Cú vuốt dài, chưa thể xác nhận phần thẻ chồng nhau.")
+                        return False
+                    shift = carousel.measure_shift(before_swipe, frame)
+                    if shift is None or not carousel.keeps_card_overlap(shift):
+                        return False
+                reached_edge = terminal_gap(frame, carousel.viewport, carousel.pitch, direction) or edge.observe(direction, shift)
+                # Keep the endpoint frame as the basis for the next direction.
+                scanned = select_in_frame() is not None if reached_edge else scan_with_nudge()
+                if not scanned:
+                    return False
+                if not remaining:
+                    self.dir_memory.record(p1_path.name, p2_path.name, "left" if direction > 0 else "right")
+                    return self._selected_pair_still_present(frame, rect)
+                if reached_edge:
+                    break
+
+        for index, (path, stars) in remaining.items():
+            detail = f" {stars} sao" if stars is not None else ""
+            self.log(f"[CHỌN RỒNG] Chưa xác minh được rồng {index} ({path.stem}{detail}, khớp cao nhất {best_seen[index]:.2f}).")
         return False
-
-    def _is_start_breed_button_lit(self, scr: np.ndarray, rect: WindowRect, bx: int, by: int, bw: int = 110, bh: int = 40) -> bool:
-        """Kiểm tra nút 'Lai Rồng' có thật sự SÁNG VÀNG không (TM_CCOEFF_NORMED vẫn khớp nút bị tối do lag!).
-        Nút sáng: V_mean ~108, tỷ lệ pixel sáng (V>150) ~0.30. Nút tối do lag: V_mean ~73, tỷ lệ V>150 = 0.00."""
-        if scr is None or scr.size == 0:
-            return True
-        lx, ly = bx - rect.left, by - rect.top
-        hw, hh = max(30, bw // 2), max(14, bh // 2)
-        x1, y1 = max(0, lx - hw), max(0, ly - hh)
-        x2, y2 = min(scr.shape[1], lx + hw), min(scr.shape[0], ly + hh)
-        patch = scr[y1:y2, x1:x2]
-        if patch.size == 0:
-            return True
-        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        v_mean = float(hsv[:, :, 2].mean())
-        bright_frac = float((hsv[:, :, 2] > 150).mean())
-        return (v_mean >= 88.0) and (bright_frac >= 0.06)
-
-    def _close_breed_dialog_for_lag(self) -> None:
-        """Đóng bảng Lai Rồng (bấm X) để vào lại khi game lag làm nút Lai không sáng hoặc kẹt chờ kết quả."""
-        scr_c, cur_r = self.vision.capture_window()
-        rx = self._find_any_close_x(scr_c, cur_r)
-        if rx.found:
-            self.input.click(rx.x, rx.y, post_delay=0.45 * self._spd, stop_check=self.should_stop)
-        else:
-            cx, cy = cur_r.rel_to_abs(0.745, 0.275)
-            self.input.click(cx, cy, post_delay=0.45 * self._spd, stop_check=self.should_stop)
 
     def _step_select_parents(self) -> BotState:
         self._set_state(BotState.SELECT_PARENTS)
         self._breed_counted_for_cycle = False
         self._pair_stats_recorded_for_cycle = False
         self._drop_recorded_for_cycle = False
+        self._pending_bless_keep = False
+        if self._check_bag_full():
+            return BotState.EXIT_BREED_TO_DUST
 
         p1 = self.config.get("selected_parent_1", "")
         p2 = self.config.get("selected_parent_2", "")
@@ -1303,49 +1245,43 @@ class DaoRongBot:
             return BotState.OPEN_BREED
 
         if not self._select_parents_dual_fast(p1_path, p2_path):
-            return BotState.EXIT_BREED_TO_DUST if self._check_bag_full() else BotState.OPEN_BREED
+            if self._check_bag_full():
+                return BotState.EXIT_BREED_TO_DUST
+            if not self.should_stop():
+                self._trigger_alert_and_pause("Chưa xác minh đủ rồng bố mẹ", "Xem nhật ký chọn rồng và kiểm tra ảnh mẫu, số sao của từng con.")
+            return BotState.SELECT_PARENTS
 
         sb_path = self._ui("btn_start_breed.png")
-        if sb_path.is_file():
-            sb_roi = self.calibrator.get_roi(self._mode_key, "btn_start_breed.png") or [0.38, 0.48, 0.58, 0.65]
-            res = self.vision.wait_for_template(
-                sb_path, timeout=2.2, threshold=self._conf("button", 0.76), roi_rel=sb_roi, stop_check=self.should_stop
-            )
-            if not res.found:
-                res = self.vision.find_template(sb_path, threshold=self._conf("button", 0.76))
-            if res.found:
-                sb_scr, sb_rect = self.vision.capture_window()
-                if not self._is_start_breed_button_lit(sb_scr, sb_rect, res.x, res.y, res.w or 110, res.h or 40):
-                    # Chỉ đọc ô 'Cần: Đang có / Cần' khi nút Lai bị tối (0ms lúc nút sáng bình thường!)
-                    can_roi = [0.24, 0.555, 0.42, 0.630] if self.vision.is_adb_mode else [0.22, 0.575, 0.41, 0.655]
-                    mat_ratio = self._read_resource_ratio(sb_scr, sb_rect, can_roi)
-                    if mat_ratio is not None:
-                        have_mat, need_mat = mat_ratio
-                        if need_mat > 0 and have_mat < need_mat:
-                            if not self.is_breed_only and not self._dusted_for_low_materials:
-                                self._dusted_for_low_materials = True
-                                self.log(f"⚠️ [HẾT NGUYÊN LIỆU LAI] Đang có {have_mat} / Cần {need_mat} -> Tự chuyển sang Hóa Bụi kiếm thêm nguyên liệu!")
-                                return BotState.EXIT_BREED_TO_DUST
-                            self.log(f"🛑 [HẾT NGUYÊN LIỆU LAI] Đang có {have_mat} / Cần {need_mat} (không đủ để lai tiếp) -> Tự dừng an toàn!")
-                            self.notifier.send_async(
-                                f"🛑 [{self.account_label}] Đã hết nguyên liệu lai ({have_mat}/{need_mat})! Bot đã tự dừng an toàn.",
-                                sb_scr,
-                            )
-                            self.stop()
-                            return BotState.OPEN_BREED
-                    self.log("⚠️ [LAG GAME] Nút 'Lai Rồng' bị tối (chưa sáng vàng) -> Tắt bảng Lai và vào lai lại!")
-                    self._close_breed_dialog_for_lag()
-                    return BotState.OPEN_BREED
-                try:
-                    self.calibrator.record(self._mode_key, "btn_start_breed.png", *sb_rect.abs_to_rel(res.x, res.y))
-                except Exception:
-                    pass
-                self.log_tech(f"[LAI RỒNG] Click 'Lai Rồng' ({res.x}, {res.y}).")
-                self.input.click(res.x, res.y, post_delay=0.10, stop_check=self.should_stop)
-            else:
-                self.log("⚠️ [LAG GAME] Không thấy nút 'Lai Rồng' sáng -> Tắt bảng Lai và vào lai lại!")
-                self._close_breed_dialog_for_lag()
-                return BotState.OPEN_BREED
+        if self.should_stop():
+            return BotState.OPEN_BREED
+        if not sb_path.is_file():
+            self._trigger_alert_and_pause("Thiếu ảnh nút Lai Rồng", "Cần bổ sung templates/ui/btn_start_breed.png.")
+            return BotState.SELECT_PARENTS
+        sb_roi = self.calibrator.get_roi(self._mode_key, "btn_start_breed.png") or [0.38, 0.48, 0.58, 0.65]
+        threshold = self._conf("button", 0.76)
+        scale_options = {"compare_scales": True} if self.vision.is_adb_mode else {}
+        self.vision.wait_for_template(
+            sb_path, timeout=2.0, threshold=threshold, roi_rel=sb_roi, stop_check=self.should_stop, **scale_options
+        )
+        if self.should_stop():
+            return BotState.OPEN_BREED
+        screen, rect = self.vision.capture_window()
+        if not self._selected_pair_still_present(screen, rect):
+            self._trigger_alert_and_pause("Ô bố mẹ đã thay đổi", "Cần xác minh lại cả hai rồng trước khi lai.")
+            return BotState.SELECT_PARENTS
+        res = self.vision.find_template(
+            sb_path, threshold=threshold, roi_rel=sb_roi,
+            screen_bgr=screen, rect=rect, **scale_options,
+        )
+        if not res.found:
+            self._trigger_alert_and_pause("Chưa thấy nút Lai Rồng", "Hãy kiểm tra lại hai ô bố mẹ và giao diện lai.")
+            return BotState.SELECT_PARENTS
+        if self.should_stop():
+            return BotState.OPEN_BREED
+        self.log_tech(f"[LAI RỒNG] Click 'Lai Rồng' ({res.x}, {res.y}).")
+        self.input.click(res.x, res.y, post_delay=0.10, stop_check=self.should_stop)
+        if self.should_stop():
+            return BotState.OPEN_BREED
 
         self._consecutive_failures = 0
         self._breed_counted_for_cycle = False
@@ -1415,6 +1351,8 @@ class DaoRongBot:
         btn_thr = self._conf("button", 0.76)
         deadline = time.monotonic() + timeout
         result_buttons = ["btn_keep.png", "btn_bless.png", "btn_sell.png"]
+        if getattr(self, "_pending_bless_keep", False):
+            result_buttons.append("btn_keep_after_bless.png")
         # Quét đúng dải nút kết quả thay vì quét toàn màn hình -> nhanh gấp ~12 lần!
         btns_band_roi = self._drag_cfg("result_buttons_roi", [0.16, 0.42, 0.64, 0.72])
 
@@ -1423,20 +1361,8 @@ class DaoRongBot:
         text_rules = self.config.get("dragon_text_rules", {})
         has_rules = any(bool(text_rules.get(k)) for k in ("bless", "keep", "sell"))
 
-        # Chờ nhanh 0.35s rồi chụp bắt ngay thông báo 'Cần trống 1 ô túi rồng để lai' (chỉ hiện ~1.5s rồi tắt!)
-        self.input.sleep_interruptible(0.35, self.should_stop)
-        if not self.should_stop():
-            bf_scr, bf_rect = self.vision.capture_window()
-            if self._check_bag_full(bf_scr, bf_rect):
-                return BotState.EXIT_BREED_TO_DUST
-        # Nếu túi chưa đầy -> nghỉ nhẹ 1.3s trong lúc hiệu ứng vỡ trứng đang chạy để tránh spam ADB screencap
-        if self.vision.is_adb_mode:
-            self.input.sleep_interruptible(1.3, self.should_stop)
-
         while time.monotonic() < deadline:
             if not self.wait_if_paused():
-                return BotState.OPEN_BREED
-            if self._need_rescan or self._need_restart:
                 return BotState.OPEN_BREED
 
             screen, rect = self.vision.capture_window()
@@ -1447,7 +1373,7 @@ class DaoRongBot:
                 nc, _, _ = self.vision.crop_roi(screen, rect, name_roi)
                 if PersistentNameCache._has_text_signal(nc):
                     res_key = f"{self._mode_key}_{rect.width}x{rect.height}"
-                    mem_hit = self.name_cache.match(nc, res_key, threshold=0.945)
+                    mem_hit = self.name_cache.match(nc, res_key, threshold=0.89)
                     if mem_hit is not None:
                         c_name, c_rar, c_stars, c_sc = mem_hit
                         synth_txt = f"{c_name} ({c_stars} sao)" if c_stars else c_name
@@ -1459,33 +1385,72 @@ class DaoRongBot:
             for bname in result_buttons:
                 bp = self._ui(bname)
                 if bp.is_file():
-                    b_roi = self.calibrator.get_roi(self._mode_key, bname) or btns_band_roi
+                    b_roi = self.calibrator.get_roi(self._mode_key, bname)
                     m_btn = self.vision.find_template(
-                        bp, threshold=btn_thr, roi_rel=b_roi, screen_bgr=screen, rect=rect
+                        bp, threshold=btn_thr, roi_rel=b_roi or btns_band_roi, screen_bgr=screen, rect=rect
                     )
+                    if not m_btn.found and b_roi and b_roi != btns_band_roi:
+                        m_btn = self.vision.find_template(
+                            bp, threshold=btn_thr, roi_rel=btns_band_roi, screen_bgr=screen, rect=rect
+                        )
                     if m_btn.found:
                         found_btns[bname] = (m_btn.x, m_btn.y)
                         self.calibrator.record(self._mode_key, bname, *rect.abs_to_rel(m_btn.x, m_btn.y))
 
-            if len(found_btns) >= 2 or "btn_keep.png" in found_btns:
+            if len(found_btns) >= 2 or "btn_keep.png" in found_btns or "btn_keep_after_bless.png" in found_btns:
                 self._cached_result_btns = found_btns
                 self._cached_result_frame = (screen, rect)
                 if not self._breed_counted_for_cycle:
                     self.stats.breeds += 1
-                    self._dusted_for_low_materials = False
                     self._breed_counted_for_cycle = True
                     self.on_stats(self.stats)
-                    if self.stats.breeds % 20 == 0:
-                        _trim_memory()
                 return BotState.CLASSIFY_AND_ACT
 
-            time.sleep(0.10 if self.vision.is_adb_mode else 0.035)
+            time.sleep(0.035)
 
-        self.log("[PHỤC HỒI] Chờ kết quả quá lâu -> Đóng bảng Lai (nếu đang kẹt) và mở lại!")
-        self._close_breed_dialog_for_lag()
+        self.log("[PHỤC HỒI] Chờ kết quả quá lâu -> Kiểm tra lại nút 'Lai Rồng' hoặc trạng thái bảng.")
         self.stats.recoveries += 1
         self.on_stats(self.stats)
         return BotState.OPEN_BREED
+
+    def _click_result_button(self, filename: str, **options: Any) -> bool:
+        coords = self._cached_result_btns.pop(filename, None)
+        if coords is None:
+            result = self._click_ui(filename, **options)
+            return bool(result and result.found)
+        if self.should_stop():
+            return False
+        self.input.click(*coords, post_delay=options.get("post_delay"), stop_check=self.should_stop)
+        return not self.should_stop()
+
+    def _verify_result_completed(self) -> bool:
+        """Chỉ ghi thành công khi game trở về bảng lai hoặc Đảo Trứng."""
+        threshold = self._conf("button", 0.76)
+        result_roi = self._drag_cfg("result_buttons_roi", [0.16, 0.42, 0.64, 0.72])
+        next_screen_buttons = ("btn_start_breed.png", "btn_egg.png")
+        result_buttons = ("btn_keep.png", "btn_keep_after_bless.png")
+        for attempt in range(4):
+            if self.should_stop():
+                return False
+            if attempt and not self.input.sleep_interruptible(0.18, self.should_stop):
+                return False
+            screen, rect = self.vision.capture_window()
+            if self._check_bag_full(screen, rect):
+                return False
+
+            def visible(filename: str, roi=None) -> bool:
+                path = self._ui(filename)
+                return path.is_file() and self.vision.find_template(
+                    path, threshold=threshold, roi_rel=roi, screen_bgr=screen, rect=rect
+                ).found
+
+            if (
+                any(visible(name) for name in next_screen_buttons)
+                and not any(visible(name, result_roi) for name in result_buttons)
+                and not visible("btn_sell_confirm.png")
+            ):
+                return True
+        return False
 
     def _has_custom_result_templates(self) -> bool:
         for d in (self.bless_dir, self.keep_dir, self.sell_dir):
@@ -1504,8 +1469,10 @@ class DaoRongBot:
         if self._check_bag_full(screen, rect):
             return BotState.EXIT_BREED_TO_DUST
 
-        action = None
-        self._last_identified = ("", "", None)
+        pending_bless_keep = getattr(self, "_pending_bless_keep", False)
+        action = "bless" if pending_bless_keep else None
+        if not pending_bless_keep:
+            self._last_identified = ("", "", None)
         name_roi = self._get_result_name_roi()
         res_key = f"{self._mode_key}_{rect.width}x{rect.height}"
         text_rules = self.config.get("dragon_text_rules", {})
@@ -1522,12 +1489,11 @@ class DaoRongBot:
             if not ocr_once_done:
                 ocr_once_done = True
                 if self.text_matcher.is_available and crop_img is not None and crop_img.size > 0:
-                    from ocr_engine import extract_stars as _ext_st_once
                     ocr_once_raw = self.text_matcher.read_name_crop(crop_img)
-                    ocr_once_stars = _ext_st_once(ocr_once_raw or "")
+                    ocr_once_stars = extract_stars(ocr_once_raw or "")
             return ocr_once_raw, ocr_once_stars
 
-        if getattr(self, "_pre_identified", None) is not None:
+        if action is None and getattr(self, "_pre_identified", None) is not None:
             pre_act, c_name, c_rar, c_stars, c_sc, nc_pre = self._pre_identified
             self._pre_identified = None
             nc_now, _, _ = self.vision.crop_roi(screen, rect, name_roi)
@@ -1537,43 +1503,13 @@ class DaoRongBot:
                 sw_cut = max(12, int(nc_now.shape[1] * 0.60))
                 if float(cv2.matchTemplate(nc_pre[:, sw_cut:], nc_now[:, sw_cut:], cv2.TM_CCOEFF_NORMED)[0, 0]) < 0.96:
                     star_ok = False
-        def _dragon_has_sensitive_star_rule(cname: str) -> bool:
-            cn_norm = normalize_vn(cname or "")
-            if not cn_norm:
-                return False
-            for r_cat in ("bless", "sell"):
-                for r_str in text_rules.get(r_cat, []) or []:
-                    if r_cat == "bless" or any(ch.isdigit() for ch in str(r_str)):
-                        if cn_norm in normalize_vn(str(r_str)):
-                            return True
-            return False
-
-        if getattr(self, "_pre_ok_guard_dummy", False) or (name_crop is not None and "pre_act" in locals()):
-            need_star_verify = any(
-                any(ch.isdigit() for ch in str(r))
-                for r in (text_rules.get("bless", ""), text_rules.get("keep", ""), text_rules.get("sell", ""))
-            )
-            is_sensitive_g1 = _dragon_has_sensitive_star_rule(c_name)
-            is_rare_g1 = str(c_rar) in ("Hiếm", "Cực hiếm", "Event")
-            must_ocr_g1 = (
-                is_rare_g1
-                or is_sensitive_g1
-                or pre_act in ("sell", "bless")
-                or c_sc < 0.955
-                or need_star_verify
-            )
-            if star_ok and must_ocr_g1:
+            if star_ok and c_stars is not None:
                 if not self.text_matcher.is_available:
                     star_ok = False
                 else:
-                    raw_now, st_now = _get_ocr_once(nc_now)
-                    if c_stars is not None and (st_now is None or st_now != c_stars):
+                    _, st_now = _get_ocr_once(nc_now)
+                    if st_now is None or st_now != c_stars:
                         star_ok = False
-                    elif raw_now:
-                        o_name, _, o_sc = self.text_matcher.identify_from_catalog(raw_now)
-                        if not o_name or o_sc < 0.80 or o_name != c_name:
-                            star_ok = False
-                            self.log_tech(f"[NHẬN DIỆN SỚM] Từ chối mẫu nhớ '{c_name}' (OCR: '{o_name or raw_now}' {o_sc:.2f})")
             if (
                 star_ok
                 and PersistentNameCache._has_text_signal(nc_now)
@@ -1586,48 +1522,29 @@ class DaoRongBot:
                 st_str = f" ({c_stars}★)" if c_stars else ""
                 self.log(f"⚡ Lai ra: {c_name}{st_str} [{c_rar}] → {act_vn} (nhớ trước 0ms)")
             else:
-                self.log_tech("[NHẬN DIỆN SỚM] Vùng tên/sao đổi hoặc chưa khớp OCR -> Đọc lại trực tiếp!")
+                self.log_tech("[NHẬN DIỆN SỚM] Vùng tên/sao đổi hoặc chưa đọc rõ sao -> Đọc lại trực tiếp!")
 
         # ƯU TIÊN 1: AI Bộ Nhớ Tự Học — nếu mẫu nhớ có số sao, BẮT BUỘC khớp với số sao OCR vừa đọc trên khung hiện tại!
         if action is None and has_rules and self.name_cache.count > 0:
             if name_crop is None:
                 name_crop, _, _ = self.vision.crop_roi(screen, rect, name_roi)
-            mem_hit = self.name_cache.match(name_crop, res_key, threshold=0.945)
+            mem_hit = self.name_cache.match(name_crop, res_key, threshold=0.89)
             if mem_hit is not None:
                 c_name, c_rar, c_stars, c_sc = mem_hit
-                synth_txt = f"{c_name} ({c_stars} sao)" if c_stars else c_name
-                tm_mem = self.text_matcher.match_text_against_rules(synth_txt, text_rules)
-                need_star_verify2 = any(
-                    any(ch.isdigit() for ch in str(r))
-                    for r in (text_rules.get("bless", ""), text_rules.get("keep", ""), text_rules.get("sell", ""))
-                )
-                is_sensitive_g2 = _dragon_has_sensitive_star_rule(c_name)
-                is_rare_g2 = str(c_rar) in ("Hiếm", "Cực hiếm", "Event")
-                must_ocr_g2 = (
-                    is_rare_g2
-                    or is_sensitive_g2
-                    or (not tm_mem.found)
-                    or tm_mem.category in ("sell", "bless")
-                    or c_sc < 0.955
-                    or need_star_verify2
-                )
                 star_verified = True
-                if must_ocr_g2:
+                if c_stars is not None:
                     if not self.text_matcher.is_available:
                         star_verified = False
-                        self.log_tech(f"[AI CACHE] Từ chối mẫu nhớ '{c_name}' vì OCR không khả dụng!")
+                        self.log_tech(f"[AI CACHE] Từ chối mẫu nhớ {c_stars}★ vì OCR không khả dụng để xác minh sao!")
                     else:
-                        raw_chk, st_chk = _get_ocr_once(name_crop)
-                        if c_stars is not None and (st_chk is None or st_chk != c_stars):
+                        _, st_chk = _get_ocr_once(name_crop)
+                        if st_chk is None or st_chk != c_stars:
                             star_verified = False
                             self.log_tech(f"[AI CACHE] Từ chối mẫu nhớ {c_stars}★ (OCR hiện tại: {st_chk}★)!")
-                        elif raw_chk:
-                            o_name, _, o_sc = self.text_matcher.identify_from_catalog(raw_chk)
-                            if not o_name or o_sc < 0.80 or o_name != c_name:
-                                star_verified = False
-                                self.log_tech(f"[AI CACHE] Từ chối mẫu nhớ '{c_name}' (OCR đọc: '{o_name or raw_chk}' {o_sc:.2f})!")
                 if star_verified:
                     self._last_identified = (c_name, c_rar, c_stars)
+                    synth_txt = f"{c_name} ({c_stars} sao)" if c_stars else c_name
+                    tm_mem = self.text_matcher.match_text_against_rules(synth_txt, text_rules)
                     if tm_mem.found:
                         action = tm_mem.category
                         dt_ms = (time.perf_counter() - t_start) * 1000.0
@@ -1653,17 +1570,21 @@ class DaoRongBot:
         if action is None and has_rules and self.config.get("enable_text_ocr", True):
             if name_crop is None:
                 name_crop, _, _ = self.vision.crop_roi(screen, rect, name_roi)
-            ocr_raw, _ = _get_ocr_once(name_crop)
+            ocr_raw, ocr_stars = _get_ocr_once(name_crop)
             if ocr_raw:
                 adapted = self.ocr_dict.lookup(ocr_raw)
-                effective_ocr = f"{adapted} ({ocr_raw.split('(', 1)[1]}" if (adapted and "(" in ocr_raw) else (adapted or ocr_raw)
+                effective_ocr = (
+                    f"{adapted} ({ocr_stars} sao)" if adapted and ocr_stars is not None else (adapted or ocr_raw)
+                )
                 tm = self.text_matcher.match_text_against_rules(effective_ocr, text_rules)
                 self._last_identified = (tm.identified_name, tm.identified_rarity, tm.stars)
                 self.log_tech(f"[ĐỌC TÊN] '{ocr_raw}' -> {tm.identified_name} [{tm.identified_rarity}, {tm.stars}★] | Luật: '{tm.rule_text}' ({tm.score:.2f})")
                 if tm.identified_name and tm.score >= 0.86:
                     self.ocr_dict.learn(ocr_raw, tm.identified_name)
-                if tm.identified_name and tm.score >= 0.92 and name_crop is not None and name_crop.size > 0:
+                if tm.identified_name and tm.score >= 0.88 and name_crop is not None and name_crop.size > 0:
                     self.name_cache.learn(name_crop, res_key, tm.identified_name, tm.identified_rarity, tm.stars)
+                if self.config.get("collect_ai_dataset", False) and tm.score < 0.85:
+                    self.dataset_collector.save_sample(screen, "low_ocr")
                 if tm.found:
                     action = tm.category
                     act_vn = {"bless": "Chúc phúc & Cất", "keep": "Cất túi", "sell": "Bán ngay"}[action]
@@ -1689,102 +1610,115 @@ class DaoRongBot:
                 self.stop()
                 return BotState.CLASSIFY_AND_ACT
 
-        keep_succeeded = False
-        if action == "keep":
-            cached_k = self._cached_result_btns.get("btn_keep.png")
-            if cached_k is not None:
-                if not self.should_stop():
-                    self.input.click(cached_k[0], cached_k[1], post_delay=0.08 * self._spd, stop_check=self.should_stop)
-                    if not self.should_stop():
-                        self.stats.kept += 1
-                        keep_succeeded = True
-            else:
-                res_k = self._click_ui("btn_keep.png", timeout=4.0, post_delay=0.16 * self._spd)
-                if res_k and res_k.found:
-                    self.stats.kept += 1
-                    keep_succeeded = True
-
-        sell_succeeded = False
-        bless_succeeded = False
+        # Bán mặc định cũng không được ghi đè luật bảo vệ rồng theo số sao.
+        star_rule_names = []
         if action == "sell":
-            cached_s = self._cached_result_btns.get("btn_sell.png")
-            clicked_s = False
-            if cached_s is not None:
-                self.input.click(cached_s[0], cached_s[1], post_delay=0.08 * self._spd, stop_check=self.should_stop)
-                clicked_s = True
-            else:
-                res_s = self._click_ui("btn_sell.png", timeout=4.0, post_delay=0.14 * self._spd)
-                clicked_s = bool(res_s and res_s.found)
-            if clicked_s:
-                res_cf = self._click_ui("btn_sell_confirm.png", timeout=4.5, retries=2, post_delay=0.12 * self._spd)
-                if res_cf and res_cf.found:
-                    self.stats.sold += 1
-                    sell_succeeded = True
+            parsed_rules = (
+                parse_rule_string(rule)
+                for category in ("sell", "keep", "bless")
+                for rule in text_rules.get(category, [])
+            )
+            star_rule_names = [dragon for dragon, operator, _ in parsed_rules if operator != "any"]
+            if star_rule_names:
+                if name_crop is None:
+                    name_crop, _, _ = self.vision.crop_roi(screen, rect, name_roi)
+                current_text, _ = _get_ocr_once(name_crop)
+                current_rule = self.text_matcher.match_text_against_rules(current_text or "", text_rules)
+                if current_rule.found:
+                    action = current_rule.category
+                    self._last_identified = (current_rule.identified_name, current_rule.identified_rarity, current_rule.stars)
+                else:
+                    star_rule_name = self.text_matcher.match_text_against_rules(
+                        current_text or "", {"sell": star_rule_names}
+                    )
+                    if not current_rule.identified_name or star_rule_name.found:
+                        action = "keep"
+                        self.log("[BẢO VỆ] Chưa xác minh được điều kiện sao để Bán trên khung hiện tại -> Cất rồng.")
 
-        elif action == "bless":
-            # Kiểm tra nhanh Đá Chúc Phúc (Cần: need/have) -> nếu không đủ đá thì Cất ngay để không mất rồng quý!
+        protected_result = False
+        if action == "sell" and star_rule_names:
+            expected = self._last_identified[2]
+            if not self.text_matcher.verify_result_stars(name_crop, expected):
+                protected_result = True
+                action = "keep"
+                self.log("[BẢO VỆ] Hai lần đọc sao không khớp hoặc thiếu dữ liệu. Cất rồng, bỏ qua sổ hóa bụi.")
+
+        if action == "bless" and not pending_bless_keep:
             bless_ratio = self._read_resource_ratio(screen, rect, [0.23, 0.54, 0.44, 0.64])
             if bless_ratio is not None:
                 need_st, have_st = bless_ratio
                 if need_st > 0 and have_st < need_st:
-                    self.log(f"⚠️ [HẾT ĐÁ CHÚC PHÚC] Cần {need_st} nhưng chỉ còn {have_st} -> Tự chuyển sang Cất rồng để giữ rồng quý!")
+                    self.log(f"⚠️ [HẾT ĐÁ CHÚC PHÚC] Cần {need_st}, chỉ còn {have_st} -> Chuyển sang Cất rồng.")
                     self.notifier.send_async(
-                        f"⚠️ [{self.account_label}] Hết Đá Chúc Phúc ({have_st}/{need_st})! Đã tự động Cất rồng quý thay thế.",
+                        f"⚠️ [{self.account_label}] Hết Đá Chúc Phúc ({have_st}/{need_st})! Tool sẽ thử Cất rồng thay thế.",
                         screen,
                     )
                     action = "keep"
-                    cached_k2 = self._cached_result_btns.get("btn_keep.png")
-                    if cached_k2 is not None:
-                        self.input.click(cached_k2[0], cached_k2[1], post_delay=0.12 * self._spd, stop_check=self.should_stop)
-                        keep_succeeded = True
-                    else:
-                        res_k2_fb = self._click_ui("btn_keep.png", timeout=3.0, post_delay=0.12 * self._spd)
-                        keep_succeeded = bool(res_k2_fb and res_k2_fb.found)
-                    if keep_succeeded:
-                        self.stats.kept += 1
-        if action == "bless":
-            cached_b = self._cached_result_btns.get("btn_bless.png")
-            clicked_b = False
-            if cached_b is not None:
-                self.input.click(cached_b[0], cached_b[1], post_delay=0.25, stop_check=self.should_stop)
-                clicked_b = True
-                self.log(f"[CHÚC PHÚC] Click ngay Chúc phúc tại {cached_b} -> Chờ hiệu ứng 2-3s xong rồi Cất...")
-            else:
-                bless_thr = min(0.68, self._conf("button", 0.76))
-                res_b = self._click_ui(
+
+        keep_succeeded = False
+        sell_succeeded = False
+        bless_succeeded = False
+        if action == "keep":
+            clicked = self._click_result_button("btn_keep.png", timeout=4.0, post_delay=0.16 * self._spd)
+            keep_succeeded = clicked and self._verify_result_completed()
+            if keep_succeeded:
+                self.stats.kept += 1
+        elif action == "sell":
+            if self._click_result_button("btn_sell.png", timeout=4.0, post_delay=0.14 * self._spd):
+                result = self._click_ui("btn_sell_confirm.png", timeout=4.5, retries=2, post_delay=0.12 * self._spd)
+                sell_succeeded = bool(result and result.found) and self._verify_result_completed()
+                if sell_succeeded:
+                    self.stats.sold += 1
+        elif action == "bless":
+            if not pending_bless_keep:
+                bless_thr = min(0.72, self._conf("button", 0.76))
+                if self._click_result_button(
                     "btn_bless.png", timeout=5.0, threshold=bless_thr, retries=3, post_delay=0.25
-                )
-                clicked_b = bool(res_b and res_b.found)
-                if clicked_b:
-                    self.log(f"[CHÚC PHÚC] Đã bấm Chúc phúc ({res_b.score:.2f}) -> Chờ hiệu ứng 2-3s xong rồi Cất...")
-            if clicked_b:
-                bless_timeout = self._timing("bless_wait_timeout", 15.0)
-                # Trong lúc chúc phúc (2-3s), toàn bộ nút ẩn đi -> chờ 2.0s rồi đợi nút Cất rồng hiện lại
-                self.input.sleep_interruptible(2.0, self.should_stop)
+                ):
+                    self._pending_bless_keep = True
+                    self._cached_result_btns.clear()
+                    self.log("[CHÚC PHÚC] Đã bấm Chúc phúc -> Chờ hiệu ứng rồi Cất...")
+                    self.input.sleep_interruptible(2.0, self.should_stop)
+            if getattr(self, "_pending_bless_keep", False) and not self.should_stop():
                 after_btn = (
                     "btn_keep_after_bless.png"
                     if self._ui("btn_keep_after_bless.png").is_file()
                     else "btn_keep.png"
                 )
-                res_k2 = self._click_ui(after_btn, timeout=bless_timeout, retries=3, post_delay=0.45 * self._spd)
-                if res_k2 and res_k2.found:
+                clicked_keep = self._click_result_button(
+                    after_btn,
+                    timeout=self._timing("bless_wait_timeout", 15.0),
+                    retries=1,
+                    post_delay=0.45 * self._spd,
+                )
+                if not clicked_keep and after_btn != "btn_keep.png" and not self.should_stop():
+                    clicked_keep = self._click_result_button("btn_keep.png", timeout=2.0, retries=1, post_delay=0.45 * self._spd)
+                bless_succeeded = clicked_keep and self._verify_result_completed()
+                if bless_succeeded:
+                    self._pending_bless_keep = False
+                    self.stats.blessed += 1
                     self.log("[CHÚC PHÚC] Chúc phúc (+1 sao) & Đã cất rồng thành công!")
-                self.stats.blessed += 1
-                bless_succeeded = True
-            else:
-                self.log("[LỖI] Không thấy nút Chúc phúc (btn_bless.png)! Hãy chụp lại ở mục Cài Đặt Vùng & Nút.")
 
         # Ghi nhận vào Sổ Tay Rồng Vừa Lai (chỉ ghi con Cất thuộc độ hiếm cho phép Hóa Bụi; TUYỆT ĐỐI không ghi con Chúc phúc!)
         id_name, id_rarity, id_stars = getattr(self, "_last_identified", ("", "", None))
-        if keep_succeeded and id_rarity:
+        if (keep_succeeded and not protected_result and not self.is_breed_only
+                and self.config.get("dust_only_session_bred", True)
+                and id_rarity and id_stars is not None):
             enabled_dr = set(self.config.get("dust_rarities", ["Nguyên Liệu"]))
-            raw_by_r = self.config.get("dust_max_star_by_rarity", {})
-            max_st = int((raw_by_r.get(id_rarity) if isinstance(raw_by_r, dict) else 0) or self.config.get("dust_max_star", 0) or 0)
-            if id_rarity in enabled_dr and (id_stars is None or max_st == 0 or id_stars <= max_st):
-                lkey = (id_rarity, int(id_stars) if id_stars is not None else -1)
+            max_st = dust_limit(self.config, id_rarity)
+            if id_rarity in enabled_dr and (max_st == 0 or id_stars <= max_st):
+                lkey = (id_rarity, int(id_stars))
                 self._session_dust_ledger[lkey] = self._session_dust_ledger.get(lkey, 0) + 1
-                star_lbl = f"{id_stars}★" if id_stars is not None else "?★"
-                self.log_tech(f"[SỔ HÓA BỤI] +1 ({id_rarity}, {star_lbl}) -> tổng chờ bụi: {sum(self._session_dust_ledger.values())}")
+                # Lưu thêm bảng màu sprite rồng vừa lai để đối chiếu khi Hóa Bụi
+                try:
+                    sh_i, sw_i = screen.shape[:2]
+                    spr = screen[int(sh_i * 0.25):int(sh_i * 0.45), int(sw_i * 0.30):int(sw_i * 0.43)]
+                    shist = self._dragon_hsv_hist(spr)
+                    if shist is not None:
+                        self._session_dust_sprites.setdefault(lkey, []).append(shist)
+                except Exception:
+                    pass
+                self.log_tech(f"[SỔ HÓA BỤI] +1 ({id_rarity}, {id_stars}★) -> tổng chờ bụi: {sum(self._session_dust_ledger.values())}")
         action_ok = keep_succeeded or sell_succeeded or bless_succeeded
         if action_ok and not getattr(self, "_pair_stats_recorded_for_cycle", False):
             self._pair_stats_recorded_for_cycle = True
@@ -1797,7 +1731,7 @@ class DaoRongBot:
                 )
             except Exception:
                 pass
-        if (id_rarity in ("Hiếm", "Cực hiếm", "Event") or action == "bless") and not getattr(self, "_drop_recorded_for_cycle", False):
+        if (id_rarity in ("Hiếm", "Cực hiếm", "Event") or bless_succeeded) and not getattr(self, "_drop_recorded_for_cycle", False):
             self._drop_recorded_for_cycle = True
             if id_rarity == "Hiếm":
                 self.stats.rare_hits += 1
@@ -1809,26 +1743,38 @@ class DaoRongBot:
                 "name": id_name or "Rồng Chúc Phúc",
                 "rarity": id_rarity or "Quý",
                 "stars": id_stars,
-                "action": action,
+                "action": action if action_ok else None,
                 "time": time.strftime("%H:%M:%S"),
             })
             if len(self.stats.recent_drops) > 30:
                 self.stats.recent_drops.pop()
-            if action == "bless" or id_rarity in ("Cực hiếm", "Event"):
+            if bless_succeeded or id_rarity in ("Cực hiếm", "Event"):
                 st_lbl = f" ({id_stars}★)" if id_stars else ""
-                act_lbl = "Chúc phúc & Cất" if action == "bless" else action.upper()
+                act_lbl = "Chúc phúc & Cất" if bless_succeeded else (action.upper() if action_ok else "chưa xác minh xử lý")
                 self.notifier.send_async(
                     f"🐉 [{self.account_label}] Nổ rồng quý: {id_name or 'Rồng Chúc Phúc'}{st_lbl} [{id_rarity or 'Quý'}] → {act_lbl}!",
                     screen,
                 )
-            if self.config.get("save_rare_snapshots", True) and (id_rarity in ("Cực hiếm", "Event") or action == "bless"):
+            if self.config.get("save_rare_snapshots", True) and (id_rarity in ("Cực hiếm", "Event") or bless_succeeded):
                 self.rare_saver.save_shot(screen, id_name or "Rong_Quy", id_stars)
 
         self.on_stats(self.stats)
+        if not action_ok and action in {"sell", "bless"} and not self.should_stop():
+            if self._check_bag_full():
+                return BotState.EXIT_BREED_TO_DUST
+            self._trigger_alert_and_pause(
+                "Chưa xác minh được xử lý rồng",
+                "Hãy kiểm tra bảng kết quả hoặc xác nhận trong game trước khi chạy tiếp.",
+            )
+            return BotState.WAIT_BREED_RESULT
+
         self._check_auto_stop_conditions(id_name, id_rarity, id_stars)
         if self.is_paused or self.should_stop():
             return BotState.SELECT_PARENTS
 
+        self.input.sleep_interruptible(0.12 * self._spd, self.should_stop)
+        if self._check_bag_full():
+            return BotState.EXIT_BREED_TO_DUST
         if keep_succeeded:
             self._keep_retry_count = 0
         elif action == "keep" and not self.should_stop():
@@ -1845,7 +1791,8 @@ class DaoRongBot:
         self._breed_counted_for_cycle = False
         self._pair_stats_recorded_for_cycle = False
         self._drop_recorded_for_cycle = False
-        self.input.sleep_interruptible(0.08 * self._spd, self.should_stop)
+        if self._check_bag_full():
+            return BotState.EXIT_BREED_TO_DUST
         return BotState.SELECT_PARENTS
 
     def _check_auto_stop_conditions(self, id_name: str, id_rarity: str, id_stars: Optional[int]) -> None:
@@ -2118,37 +2065,39 @@ class DaoRongBot:
         """Quét TẤT CẢ thẻ thuộc các độ hiếm được phép Hóa Bụi trên cả 2 cột trái & phải (có khử trùng NMS)."""
         roi = self._get_padded_dust_roi()
         thr = self._conf("nguyen_lieu", 0.70)
-        enabled_rarities = self.config.get("dust_rarities", ["Nguyên Liệu"]) or ["Nguyên Liệu"]
-        results: List[MatchResult] = []
-        picked: List[Tuple[int, int]] = []
+        enabled_rarities = self.config.get("dust_rarities", ["Nguyên Liệu"])
+        if not enabled_rarities:
+            return []
         crop, ox, oy = self.vision.crop_roi(screen, rect, roi)
 
+        matches: List[MatchResult] = []
+        neighborhood = np.ones((3, 3), dtype=np.uint8)
         for rar_name in enabled_rarities:
             fname = self.DUST_RARITY_TEMPLATES.get(rar_name)
             if not fname:
                 continue
-            target_p = self._ui(fname)
-            if not target_p.is_file():
-                continue
-            tpl_img = self.vision._load_template(target_p, target_rect=rect)
-            if tpl_img is None or crop.shape[0] < tpl_img.shape[0] or crop.shape[1] < tpl_img.shape[1]:
-                continue
-            th, tw = tpl_img.shape[:2]
-            badge_thr = min(thr, 0.64) if rar_name == "Nguyên Liệu" else max(0.78, thr)
-            res_map = cv2.matchTemplate(crop, tpl_img, cv2.TM_CCOEFF_NORMED)
-            ys, xs = np.where(res_map >= badge_thr)
-            cands = sorted(
-                [(float(res_map[y, x]), int(x), int(y)) for y, x in zip(ys, xs)],
-                reverse=True,
-            )
-            for sc, px, py in cands:
-                cx, cy = ox + px + tw // 2, oy + py + th // 2
-                if any(abs(cx - ex) < 42 and abs(cy - ey) < 42 for ex, ey in picked):
+            badge_thr = thr if rar_name == "Nguyên Liệu" else max(0.78, thr)
+            for _, template in self.vision.iter_template_variants(self._ui(fname), rect, compare_scales=True):
+                th, tw = template.shape[:2]
+                if crop.shape[0] < th or crop.shape[1] < tw:
                     continue
-                picked.append((cx, cy))
-                results.append(MatchResult(found=True, name=rar_name, score=sc, x=cx, y=cy, w=tw, h=th))
+                scores = cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED)
+                ys, xs = np.where((scores >= badge_thr) & (scores == cv2.dilate(scores, neighborhood)))
+                for py, px in zip(ys, xs):
+                    matches.append(MatchResult(
+                        found=True, name=rar_name, score=float(scores[py, px]),
+                        x=ox + int(px) + tw // 2, y=oy + int(py) + th // 2, w=tw, h=th,
+                    ))
 
-        results.sort(key=lambda m: (m.y // 40, m.x))
+        # Mỗi thẻ có thể khớp ở nhiều tỷ lệ. Giữ nhận diện mạnh nhất của mỗi vị trí.
+        results: List[MatchResult] = []
+        merge_x = max(8, round(42 * rect.width / 1330))
+        merge_y = max(8, round(42 * rect.height / 761))
+        for match in sorted(matches, key=lambda candidate: candidate.score, reverse=True):
+            if any(abs(match.x - card.x) < merge_x and abs(match.y - card.y) < merge_y for card in results):
+                continue
+            results.append(match)
+        results.sort(key=lambda card: (card.y // merge_y, card.x))
 
         if not results and self.dust_targets_dir.is_dir():
             best = self.vision.find_best_across_folders(
@@ -2158,8 +2107,143 @@ class DaoRongBot:
                 results.append(best)
         return results
 
+    def _dust_interrupted(self) -> bool:
+        return self.should_stop() or self.is_paused or self._need_rescan or self._need_restart
+
+    @staticmethod
+    def _dust_card_image(screen: np.ndarray, rect: WindowRect, card: MatchResult) -> np.ndarray:
+        sx, sy = rect.width / 1330.0, rect.height / 761.0
+        left = max(0, card.x - rect.left - int(28 * sx))
+        top = max(0, card.y - rect.top - int(18 * sy))
+        return screen[top:top + int(115 * sy), left:left + int(145 * sx)]
+
+    @staticmethod
+    def _dust_sprite_similarity(card: np.ndarray, preview: np.ndarray) -> float:
+        thumbnails = []
+        for image in (card, preview):
+            h, w = image.shape[:2]
+            inner = image[int(h * 0.20):int(h * 0.82), int(w * 0.20):int(w * 0.80)]
+            thumbnails.append(cv2.resize(inner, (32, 32), interpolation=cv2.INTER_AREA))
+        # Dung sai một dịch chuyển nhỏ giữa ảnh trong túi và ô Xem Trước.
+        template = thumbnails[0][4:-4, 4:-4]
+        if float(template.std(axis=(0, 1)).max()) < 5.0:
+            template = thumbnails[0]
+        scores = cv2.matchTemplate(thumbnails[1], template, cv2.TM_CCOEFF_NORMED)
+        return float(scores.max())
+
+    def _wait_for_dust_preview(
+        self, selected: PendingDust, card_hist: np.ndarray, previous_preview: np.ndarray,
+    ) -> bool:
+        reason = "ô Xem Trước chưa tải hoặc thiếu chi tiết"
+        for attempt in range(5 if self.vision.is_adb_mode else 3):
+            if self._dust_interrupted():
+                return False
+            if attempt and not self.input.sleep_interruptible(0.18, self._dust_interrupted):
+                return False
+            screen, rect = self.vision.capture_window()
+            if rect != selected.rect:
+                reason = "vùng cửa sổ đã đổi sau khi chọn"
+                break
+            preview, _, _ = self.vision.crop_roi(screen, rect, self.DUST_PREVIEW_ROI)
+            preview_hist = self._dragon_hsv_hist(preview)
+            if preview_hist is None:
+                continue
+            color = float(cv2.compareHist(card_hist, preview_hist, cv2.HISTCMP_CORREL))
+            shape = self._dust_sprite_similarity(selected.card_image, preview)
+            # Khi ảnh xem trước đã có sẵn, chỉ chấp nhận nếu hình dạng khớp chặt với thẻ.
+            changed = compute_frame_diff(previous_preview, preview) >= 2.0
+            if color < 0.65 or shape < (0.38 if changed else 0.85):
+                reason = f"ô Xem Trước không khớp thẻ (màu {color:.2f}, hình {shape:.2f})"
+                continue
+            card = selected.card
+            image_now = self._dust_card_image(screen, rect, card)
+            card_visible = (
+                image_now.shape == selected.card_image.shape
+                and self._dragon_hsv_hist(image_now) is not None
+                and self._dust_sprite_similarity(selected.card_image, image_now) >= 0.75
+            )
+            # Ô xem trước có thể che thẻ hoặc số sao. Khi đó cần ảnh mới khớp đặc trưng chặt hơn.
+            if not card_visible and (not changed or shape < 0.85):
+                reason = "thẻ không còn đọc được trong danh sách và ô Xem Trước chưa đủ rõ"
+                continue
+            if card_visible:
+                if self._is_card_locked(screen, rect, card.x, card.y, card.w, card.h) or self._is_card_protected(screen, rect, card.x, card.y, card.w, card.h):
+                    reason = "thẻ có dấu khóa hoặc thuộc danh sách bảo vệ"
+                    break
+                if selected.stars is not None:
+                    stars_now = self._read_card_star(screen, rect, card.x, card.y, card.w, card.h)
+                    if stars_now is not None and stars_now != selected.stars:
+                        reason = f"số sao sau khi chọn khác thẻ dự kiến ({stars_now}★)"
+                        continue
+            return not self._dust_interrupted()
+
+        self.log(f"🛡️ [HÓA BỤI] Bỏ qua thẻ vì {reason}.")
+        return False
+
+    def _verify_dust_completion(self) -> bool:
+        pending = self._pending_dust
+        if pending is None:
+            return True
+        dust_button = self._ui("btn_dust.png")
+        close_dust = self._ui("btn_close_dust_x.png")
+        confirm_button = self._ui("btn_dust_confirm.png")
+        threshold = self._conf("button", 0.76)
+        compare_scales = self.vision.is_adb_mode
+        verified_frames = 0
+        for attempt in range(4):
+            if attempt and not self.input.sleep_interruptible(0.18, self._dust_interrupted):
+                break
+            screen, rect = self.vision.capture_window()
+            options = {"screen_bgr": screen, "rect": rect, "threshold": threshold, "compare_scales": compare_scales}
+            if rect != pending.rect or self.vision.find_template(confirm_button, **options).found:
+                verified_frames = 0
+                continue
+            if not any(self.vision.find_template(path, **options).found for path in (dust_button, close_dust)):
+                verified_frames = 0
+                continue
+            image_now = self._dust_card_image(screen, rect, pending.card)
+            if image_now.shape != pending.card_image.shape or compute_frame_diff(pending.card_image, image_now) < 8.0:
+                verified_frames = 0
+                continue
+            if self._dragon_hsv_hist(image_now) is not None and self._dust_sprite_similarity(pending.card_image, image_now) >= 0.82:
+                verified_frames = 0
+                continue
+            preview, _, _ = self.vision.crop_roi(screen, rect, self.DUST_PREVIEW_ROI)
+            if self._dragon_hsv_hist(preview) is not None and self._dust_sprite_similarity(pending.card_image, preview) >= 0.82:
+                verified_frames = 0
+                continue
+            verified_frames += 1
+            if verified_frames == 2:
+                break
+        if verified_frames < 2:
+            return False
+
+        self._pending_dust = None
+        self.stats.dusted += 1
+        if pending.session_sample_index is not None:
+            key = (pending.card.name, pending.stars)
+            count = self._session_dust_ledger.get(key, 0)
+            sprites = self._session_dust_sprites.get(key, [])
+            if count > 0 and pending.session_sample_index < len(sprites):
+                self._session_dust_ledger[key] = count - 1
+                sprites.pop(pending.session_sample_index)
+        self.on_stats(self.stats)
+        self.log(f"[HÓA BỤI] Đã kiểm tra thẻ rời danh sách [{pending.card.name}] (tổng: {self.stats.dusted}).")
+        return True
+
     def _step_dust_materials(self) -> BotState:
         self._set_state(BotState.DUST_MATERIALS)
+        resuming_confirmation = self._pending_dust is not None
+        if resuming_confirmation and not self._verify_dust_completion():
+            if not self._dust_interrupted():
+                self._trigger_alert_and_pause(
+                    "Chưa xác minh Hóa Bụi",
+                    "Hãy kiểm tra rồng và hộp Xác nhận trong game. Tool chưa cập nhật sổ và sẽ không bấm lại.",
+                )
+            return BotState.DUST_MATERIALS
+        if not self.config.get("dust_rarities", ["Nguyên Liệu"]):
+            self._trigger_alert_and_pause("Chưa chọn độ hiếm Hóa Bụi", "Chọn nhóm rồng được phép Hóa Bụi trước khi chạy lại.")
+            return BotState.DUST_MATERIALS
         roi = self._get_padded_dust_roi()
         start_rel = self._drag_cfg("dust_drag_start", [0.77, 0.74])
         end_rel = self._drag_cfg("dust_drag_end", [0.77, 0.28])
@@ -2167,64 +2251,28 @@ class DaoRongBot:
         drag_dur = float(self._drag_cfg("drag_duration", 0.38)) * self._spd
         hold_end = float(self._drag_cfg("drag_hold_end", 0.12))
         settle = self._timing("scroll_settle_delay", 0.50)
-        dust_max_star = int(self.config.get("dust_max_star", 0) or 0)
-        raw_by_rar = self.config.get("dust_max_star_by_rarity", {})
-        dust_max_by_rar: Dict[str, int] = {}
-        if isinstance(raw_by_rar, dict):
-            for rk, rv in raw_by_rar.items():
-                try:
-                    iv = int(rv or 0)
-                    if iv > 0:
-                        dust_max_by_rar[str(rk)] = iv
-                except Exception:
-                    pass
         only_session = bool(self.config.get("dust_only_session_bred", True))
         use_ledger = only_session and (str(self.config.get("bot_mode", "breed_and_dust")) != "dust_only")
         if use_ledger:
             tot_l = sum(self._session_dust_ledger.values())
             if tot_l <= 0:
-                self.log("🛡️ [SỔ HÓA BỤI - DỪNG AN TOÀN] Sổ tay chưa ghi nhận rồng mới lai nào trong phiên này -> Tự DỪNG để bảo vệ 100% rồng cũ trong túi!")
+                if resuming_confirmation:
+                    return BotState.RETURN_TO_EGG_ISLAND
+                self.log("🛡️ [SỔ HÓA BỤI] Chưa ghi nhận rồng mới lai nào trong phiên này. Đã dừng Hóa Bụi theo phiên.")
                 self.notifier.send_async(f"🛡️ [{self.account_label}] Túi đầy sẵn từ trước, Sổ Hóa Bụi đã tự dừng để bảo vệ rồng cũ trong túi!")
                 self.stop()
                 return BotState.OPEN_BREED
-            self.log(f"📒 [SỔ HÓA BỤI] Chỉ hóa bụi đúng {tot_l} rồng vừa lai trong đợt này (tự né 100% rồng cũ trong túi)!")
+            self.log(f"📒 [SỔ HÓA BỤI] Có {tot_l} lượt hóa bụi trong sổ phiên. Đang đối chiếu từng thẻ với mẫu đã ghi.")
 
         empty_scrolls = 0
         bottom_hit_count = 0
         dust_fail_count = 0
         tab_fix_count = 0
-        cached_dust_btn: Optional[Tuple[int, int]] = None
         skipped_pts: List[Tuple[int, int]] = []
-        # Bộ nhớ dấu vân tay ảnh nhỏ (64x48) cho thẻ Cấm Hóa Bụi / Khóa / Vượt sao đứng yên tại chỗ (bỏ qua trong 0.1ms nếu không đổi pixel!)
-        safe_slot_cache: List[Tuple[int, int, np.ndarray]] = []
-
-        def _slot_fingerprint(scr_img: np.ndarray, rct: WindowRect, cx: int, cy: int) -> Optional[np.ndarray]:
-            lx, ly = cx - rct.left, cy - rct.top
-            x1, y1 = max(0, lx - 24), max(0, ly - 16)
-            x2, y2 = min(scr_img.shape[1], lx + 88), min(scr_img.shape[0], ly + 68)
-            if x2 - x1 < 20 or y2 - y1 < 20:
-                return None
-            return cv2.resize(scr_img[y1:y2, x1:x2], (64, 48), interpolation=cv2.INTER_AREA)
-
-        def _is_cached_safe_slot(scr_img: np.ndarray, rct: WindowRect, cx: int, cy: int) -> bool:
-            if not safe_slot_cache:
-                return False
-            fp = _slot_fingerprint(scr_img, rct, cx, cy)
-            if fp is None:
-                return False
-            for sx_c, sy_c, ref_fp in safe_slot_cache:
-                if abs(cx - sx_c) < 22 and abs(cy - sy_c) < 22:
-                    if compute_frame_diff(ref_fp, fp) < 2.5:
-                        return True
-            return False
-
-        def _remember_safe_slot(scr_img: np.ndarray, rct: WindowRect, cx: int, cy: int) -> None:
-            fp = _slot_fingerprint(scr_img, rct, cx, cy)
-            if fp is not None:
-                safe_slot_cache[:] = [item for item in safe_slot_cache if not (abs(cx - item[0]) < 22 and abs(cy - item[1]) < 22)]
-                safe_slot_cache.append((cx, cy, fp))
-                if len(safe_slot_cache) > 16:
-                    safe_slot_cache.pop(0)
+        check_open_confirmation = True
+        confirm_path = self._ui("btn_dust_confirm.png")
+        compare_scales = self.vision.is_adb_mode
+        confirm_threshold = self._conf("button", 0.76)
 
         while not self.should_stop():
             if not self.wait_if_paused():
@@ -2236,6 +2284,17 @@ class DaoRongBot:
                 break
 
             screen, rect = self.vision.capture_window()
+            if check_open_confirmation:
+                check_open_confirmation = False
+                if self.vision.find_template(
+                    confirm_path, threshold=confirm_threshold, screen_bgr=screen, rect=rect,
+                    compare_scales=compare_scales,
+                ).found:
+                    self._trigger_alert_and_pause(
+                        "Hộp Xác nhận đã mở",
+                        "Hãy đóng hộp Xác nhận Hóa Bụi đang mở trong game trước khi tiếp tục.",
+                    )
+                    return BotState.DUST_MATERIALS
             candidates = self._find_all_dust_candidates(screen=screen, rect=rect)
 
             chosen: Optional[MatchResult] = None
@@ -2244,40 +2303,50 @@ class DaoRongBot:
             for cand in candidates:
                 if any(abs(cand.x - sx) < 30 and abs(cand.y - sy) < 30 for sx, sy in skipped_pts):
                     continue
-                if _is_cached_safe_slot(screen, rect, cand.x, cand.y):
-                    skipped_pts.append((cand.x, cand.y))
-                    continue
                 if self._is_card_locked(screen, rect, cand.x, cand.y, cand.w, cand.h):
                     self.log(f"[HÓA BỤI] Bỏ qua rồng đang bị khóa (🔒) tại ({cand.x}, {cand.y}).")
-                    _remember_safe_slot(screen, rect, cand.x, cand.y)
                     skipped_pts.append((cand.x, cand.y))
                     continue
                 if self._is_card_protected(screen, rect, cand.x, cand.y, cand.w, cand.h):
                     self.log(f"🛡️ [CẤM HÓA BỤI] Bỏ qua rồng cũ được bảo vệ tại ({cand.x}, {cand.y}).")
-                    _remember_safe_slot(screen, rect, cand.x, cand.y)
                     skipped_pts.append((cand.x, cand.y))
                     continue
 
+                dust_max_star = dust_limit(self.config, cand.name)
                 c_star = None
-                eff_max_star = dust_max_by_rar.get(cand.name, dust_max_star)
-                if use_ledger or eff_max_star > 0:
+                if use_ledger or dust_max_star > 0:
                     c_star = self._read_card_star(screen, rect, cand.x, cand.y, cand.w, cand.h)
                     if c_star is None:
                         self.log(f"🛡️ [HÓA BỤI - AN TOÀN] Không đọc rõ số sao của thẻ [{cand.name}] -> Bỏ qua an toàn!")
                         skipped_pts.append((cand.x, cand.y))
                         continue
-                    if eff_max_star > 0 and c_star > eff_max_star:
-                        self.log(f"🛡️ [HÓA BỤI] Chừa lại rồng [{cand.name}] {c_star}★ (> mức tối đa {eff_max_star}★).")
-                        _remember_safe_slot(screen, rect, cand.x, cand.y)
+                    if dust_max_star > 0 and c_star > dust_max_star:
+                        self.log(f"🛡️ [HÓA BỤI] Chừa lại rồng [{cand.name}] {c_star}★ (> mức tối đa {dust_max_star}★).")
                         skipped_pts.append((cand.x, cand.y))
                         continue
                     if use_ledger:
-                        lkey_exact = (cand.name, int(c_star))
-                        lkey_any = (cand.name, -1)
-                        if self._session_dust_ledger.get(lkey_exact, 0) <= 0 and self._session_dust_ledger.get(lkey_any, 0) <= 0:
+                        lkey = (cand.name, int(c_star))
+                        if self._session_dust_ledger.get(lkey, 0) <= 0:
                             self.log_tech(f"[SỔ HÓA BỤI] Bỏ qua rồng cũ [{cand.name} {c_star}★] (không nằm trong sổ vừa lai).")
                             skipped_pts.append((cand.x, cand.y))
                             continue
+                        spr_list = self._session_dust_sprites.get(lkey, [])
+                        if not spr_list:
+                            self.log(f"🛡️ [SỔ HÓA BỤI] Thiếu bằng chứng mẫu màu phiên cho {cand.name} {c_star}★ -> Bỏ qua an toàn!")
+                            skipped_pts.append((cand.x, cand.y))
+                            continue
+                        c_hist = self._dragon_hsv_hist(self._dust_card_image(screen, rect, cand))
+                        if c_hist is None:
+                            skipped_pts.append((cand.x, cand.y))
+                            continue
+                        sims = [float(cv2.compareHist(c_hist, sh, cv2.HISTCMP_CORREL)) for sh in spr_list]
+                        best_idx = int(np.argmax(sims))
+                        best_sp = sims[best_idx]
+                        if best_sp < 0.72:
+                            self.log(f"🛡️ [SỔ HÓA BỤI] Bỏ qua thẻ trùng {cand.name} {c_star}★ nhưng khác màu rồng vừa lai (khớp={best_sp:.2f})!")
+                            skipped_pts.append((cand.x, cand.y))
+                            continue
+                        chosen_spr_idx = best_idx
 
                 chosen = cand
                 chosen_star = c_star
@@ -2297,53 +2366,30 @@ class DaoRongBot:
                 click_x = max(rect.left + roi_px[0] + 6, min(rect.left + roi_px[2] - 6, chosen.x + dx))
                 click_y = max(rect.top + roi_px[1] + 6, min(rect.top + roi_px[3] - 6, chosen.y + dy))
 
-                # Xác minh lại ngay trước khi bấm Hóa Bụi: kiểm tra khóa / cấm bụi trên khung hình tươi!
-                if self._is_card_locked(screen, rect, chosen.x, chosen.y, chosen.w, chosen.h) or self._is_card_protected(screen, rect, chosen.x, chosen.y, chosen.w, chosen.h, card_star=chosen_star):
-                    self.log("🛡️ [XÁC MINH LẠI] Thẻ vừa chọn có dấu bảo vệ/khóa -> Bỏ qua an toàn!")
+                card_image = self._dust_card_image(screen, rect, chosen).copy()
+                pre_card_hist = self._dragon_hsv_hist(card_image)
+                if pre_card_hist is None:
+                    self.log("🛡️ [HÓA BỤI] Thẻ dự kiến thiếu chi tiết để xác minh.")
                     skipped_pts.append((chosen.x, chosen.y))
                     continue
-                # Lưu khung Xem Trước bên trái trước khi click để xác nhận sau khi click ô Xem Trước có rồng thật (không trống/đen)
-                sh0, sw0 = screen.shape[:2]
-                pre_pv_box = screen[int(sh0 * 0.25):int(sh0 * 0.45), int(sw0 * 0.27):int(sw0 * 0.41)].copy()
 
+                selection = PendingDust(chosen, rect, card_image, chosen_star, chosen_spr_idx)
+                previous_preview, _, _ = self.vision.crop_roi(screen, rect, self.DUST_PREVIEW_ROI)
+                if self._dust_interrupted():
+                    return BotState.DUST_MATERIALS
                 self.log(f"[HÓA BỤI] {col_side} ({chosen.score:.2f}) -> Click giữa rồng ({click_x}, {click_y}).")
-                self.input.click(click_x, click_y, post_delay=0.25 * self._spd, stop_check=self.should_stop)
+                self.input.click(click_x, click_y, post_delay=0.45 * self._spd, stop_check=self._dust_interrupted)
 
-                # Chờ tối đa 4 khung hình để ô Xem Trước bên trái tải xong ảnh rồng vừa chọn!
-                pv_matched = False
-                pv_reason = "ô Xem Trước trống/chưa tải xong"
-                for _pv_try in range(4):
-                    if self.should_stop():
-                        break
-                    post_scr, post_rect = self.vision.capture_window()
-                    ph, pw = post_scr.shape[:2]
-                    preview_box = post_scr[int(ph * 0.25):int(ph * 0.45), int(pw * 0.27):int(pw * 0.41)]
-                    pv_max_std = max(float(preview_box[:, :, c].std()) for c in range(3)) if (preview_box.size > 0 and preview_box.ndim == 3) else (float(preview_box.std()) if preview_box.size > 0 else 0.0)
-                    if preview_box.size > 0 and pv_max_std >= 12.0:
-                        pv_hsv = cv2.cvtColor(preview_box, cv2.COLOR_BGR2HSV) if preview_box.ndim == 3 else None
-                        has_sprite = True if pv_hsv is None else (float((pv_hsv[:, :, 2] > 95).mean()) >= 0.06 or float((pv_hsv[:, :, 1] > 85).mean()) >= 0.06)
-                        pv_changed = compute_frame_diff(pre_pv_box, preview_box) >= 2.0
-                        if has_sprite and (pv_changed or pv_max_std >= 18.0):
-                            pv_matched = True
-                            break
-                        pv_reason = "ô Xem Trước chưa cập nhật rồng mới"
-                    else:
-                        pv_reason = "ô Xem Trước trống/chưa tải xong"
-                    if _pv_try < 3:
-                        self.input.sleep_interruptible(0.18 * self._spd, self.should_stop)
-
-                if not pv_matched:
-                    self.log(f"🛡️ [XÁC MINH SAU CLICK] Bỏ qua thẻ vì {pv_reason} -> Không bấm Hóa Bụi!")
+                if not self._wait_for_dust_preview(selection, pre_card_hist, previous_preview):
                     skipped_pts.append((chosen.x, chosen.y))
                     continue
 
-                if cached_dust_btn is not None:
-                    self.input.click(cached_dust_btn[0], cached_dust_btn[1], post_delay=0.22 * self._spd, stop_check=self.should_stop)
-                    res_dust = MatchResult(found=True, name="btn_dust.png", score=1.0, x=cached_dust_btn[0], y=cached_dust_btn[1])
-                else:
-                    res_dust = self._click_ui("btn_dust.png", timeout=3.0, retries=1, post_delay=0.24 * self._spd)
-                    if res_dust and res_dust.found:
-                        cached_dust_btn = (res_dust.x, res_dust.y)
+                res_dust = self._click_ui(
+                    "btn_dust.png", timeout=3.0, retries=1, post_delay=0.4 * self._spd,
+                    cancel_check=self._dust_interrupted,
+                )
+                if self._dust_interrupted():
+                    return BotState.DUST_MATERIALS
                 if not (res_dust and res_dust.found):
                     rb_fix = self.vision.find_template(self._ui("btn_dust_bottle.png"), threshold=0.70)
                     if rb_fix.found:
@@ -2352,7 +2398,7 @@ class DaoRongBot:
                             self.log("[HÓA BỤI] Bấm chuyển tab Hóa Bụi 3 lần không thành công -> Thoát an toàn.")
                             break
                         self.log(f"[CHẨN ĐOÁN] Phát hiện đang ở nhầm tab Tẩy Tủy -> Bấm lại bình Hóa Bụi ({tab_fix_count}/3)!")
-                        self.input.click(rb_fix.x, rb_fix.y, post_delay=0.6 * self._spd, stop_check=self.should_stop)
+                        self.input.click(rb_fix.x, rb_fix.y, post_delay=0.6 * self._spd, stop_check=self._dust_interrupted)
                         continue
                     dust_fail_count += 1
                     skipped_pts.append((chosen.x, chosen.y))
@@ -2361,45 +2407,32 @@ class DaoRongBot:
                         self.log("[HÓA BỤI] Lỗi không thấy nút Hóa Bụi liên tiếp 3 lần -> Đóng bảng Hóa Bụi an toàn.")
                         break
                     continue
-                if res_dust and res_dust.found:
-                    if self.should_stop():
-                        break
-                    res_cf = self._click_ui(
-                        "btn_dust_confirm.png", timeout=1.3, retries=1, post_delay=0.22 * self._spd
-                    )
-                    if not (res_cf and res_cf.found) and cached_dust_btn is not None and not self.should_stop():
-                        # Nếu bấm theo tọa độ lưu chưa bật bảng xác nhận -> kiểm tra nhanh nút Hóa Bụi còn sáng không rồi mới thử lại!
-                        cached_dust_btn = None
-                        res_dust2 = self._click_ui("btn_dust.png", timeout=1.1, retries=1, post_delay=0.22 * self._spd)
-                        if res_dust2 and res_dust2.found:
-                            cached_dust_btn = (res_dust2.x, res_dust2.y)
-                            res_cf = self._click_ui(
-                                "btn_dust_confirm.png", timeout=1.1, retries=1, post_delay=0.22 * self._spd
-                            )
-                    if res_cf and res_cf.found and not self.should_stop():
-                        dust_fail_count = 0
-                        self.stats.dusted += 1
-                        if use_ledger and chosen_star is not None:
-                            lkey_exact = (chosen.name, int(chosen_star))
-                            lkey_any = (chosen.name, -1)
-                            if self._session_dust_ledger.get(lkey_exact, 0) > 0:
-                                self._session_dust_ledger[lkey_exact] -= 1
-                            elif self._session_dust_ledger.get(lkey_any, 0) > 0:
-                                self._session_dust_ledger[lkey_any] -= 1
-                        self.on_stats(self.stats)
-                        skipped_pts.clear()
-                        rem = sum(self._session_dust_ledger.values()) if use_ledger else -1
-                        rem_s = f" | Còn lại trong sổ: {rem}" if rem >= 0 else ""
-                        self.log(f"[HÓA BỤI] Xong [{chosen.name}{f' {chosen_star}★' if chosen_star else ''}] (tổng: {self.stats.dusted}{rem_s}).")
-                    else:
-                        self.log("[HÓA BỤI] Không hiện bảng Xác nhận (rồng có thể đang khóa) -> Đánh dấu bỏ qua thẻ này.")
-                        _remember_safe_slot(screen, rect, chosen.x, chosen.y)
-                        skipped_pts.append((chosen.x, chosen.y))
+                confirm = self.vision.wait_for_template(
+                    confirm_path, timeout=2.6, threshold=confirm_threshold,
+                    stop_check=self._dust_interrupted, compare_scales=compare_scales,
+                )
+                if self._dust_interrupted():
+                    return BotState.DUST_MATERIALS
+                if not confirm.found:
+                    self.log("[HÓA BỤI] Không hiện bảng Xác nhận (rồng có thể đang khóa) -> Đánh dấu bỏ qua thẻ này.")
+                    skipped_pts.append((chosen.x, chosen.y))
+                    continue
+
+                self._pending_dust = selection
+                self.input.click(confirm.x, confirm.y, post_delay=0.45 * self._spd, stop_check=self._dust_interrupted)
+                if not self._verify_dust_completion():
+                    if not self._dust_interrupted():
+                        self._trigger_alert_and_pause(
+                            "Chưa xác minh Hóa Bụi",
+                            "Hãy kiểm tra rồng và hộp Xác nhận trong game. Tool chưa cập nhật sổ và sẽ không bấm lại.",
+                        )
+                    return BotState.DUST_MATERIALS
+                dust_fail_count = 0
+                skipped_pts.clear()
                 continue
 
-            # Chuẩn bị cuộn xuống -> xóa danh sách tọa độ bỏ qua & dấu vân tay ô của khung hình cũ
+            # Chuẩn bị cuộn xuống -> xóa danh sách tọa độ bỏ qua của khung hình cũ
             skipped_pts.clear()
-            safe_slot_cache.clear()
 
             empty_scrolls += 1
             if empty_scrolls > max_scrolls:
@@ -2410,17 +2443,20 @@ class DaoRongBot:
             x1, y1 = rect.rel_to_abs(start_rel[0], start_rel[1])
             x2, y2 = rect.rel_to_abs(end_rel[0], end_rel[1])
             self.log(f"[HÓA BỤI] Kéo danh sách 2 cột xuống ({empty_scrolls}/{max_scrolls})...")
+            if self._dust_interrupted():
+                return BotState.DUST_MATERIALS
             if self.input.is_adb_mode:
                 # Thu hẹp quãng vuốt ADB & tăng thời gian để triệt tiêu quán tính trôi lố trên LDPlayer
                 mid_x = (x1 + x2) // 2
                 ax1 = int(mid_x + (x1 - mid_x) * 0.62)
                 ax2 = int(mid_x + (x2 - mid_x) * 0.62)
-                self.input.smooth_drag(ax1, y1, ax2, y2, duration=max(0.55, drag_dur * 1.45), hold_end=0.18, stop_check=self.should_stop)
+                self.input.smooth_drag(ax1, y1, ax2, y2, duration=max(0.55, drag_dur * 1.45), hold_end=0.18, stop_check=self._dust_interrupted)
             else:
                 self.input.smooth_drag(
-                    x1, y1, x2, y2, duration=drag_dur, hold_end=hold_end, stop_check=self.should_stop
+                    x1, y1, x2, y2, duration=drag_dur, hold_end=hold_end, stop_check=self._dust_interrupted
                 )
-            self.input.sleep_interruptible(settle, self.should_stop)
+            if not self.input.sleep_interruptible(settle, self._dust_interrupted):
+                return BotState.DUST_MATERIALS
 
             after_scr, after_rect = self.vision.capture_window()
             after_roi, _, _ = self.vision.crop_roi(after_scr, after_rect, roi)
@@ -2435,7 +2471,6 @@ class DaoRongBot:
             else:
                 bottom_hit_count = 0
 
-        _trim_memory()
         return BotState.RETURN_TO_EGG_ISLAND
 
     # ------------------------------------------------------------------

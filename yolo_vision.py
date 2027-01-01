@@ -101,6 +101,8 @@ class YoloLevel2Vision:
             sess_opt = ort.SessionOptions()
             sess_opt.intra_op_num_threads = 2
             sess_opt.inter_op_num_threads = 1
+            for pool in ("intra_op", "inter_op"):
+                sess_opt.add_session_config_entry(f"session.{pool}.allow_spinning", "0")
             sess_opt.enable_cpu_mem_arena = False
             sess_opt.enable_mem_pattern = False
             self._session = ort.InferenceSession(

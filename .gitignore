@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.venv/
+build*/
+dist/
+*.spec
+profiles/
+lich_su_rong_quy/
+ai_dataset/
+pair_stats.json
+ocr_learned_map.json
+templates/auto_learned/
+templates/parents/
+templates/protect_dust/

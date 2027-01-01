@@ -45,6 +45,20 @@ class StageUpdateTest(unittest.TestCase):
                 self.assertNotIn("config.json", contents)
                 self.assertEqual((script.parent / "extracted/bundle/DaoRong_tool.exe").read_bytes(), exe)
 
+    def test_bad_digest_rejected_before_extraction(self):
+        response = UpdateResponse(make_archive(b"test"))
+        with patch("updater.urllib.request.urlopen", return_value=response), patch("updater.zipfile.ZipFile") as unzip:
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                updater.download_and_prepare_update("https://example.invalid/new", Path.cwd(), expected_sha256="0"*64)
+            unzip.assert_not_called()
+
+    def test_missing_digest_blocks_new_release(self):
+        data = b'{"version":"999.0","download_url":"https://example.invalid/new"}'
+        with patch("updater.urllib.request.urlopen", return_value=UpdateResponse(data)):
+            info = updater.check_for_update("")
+        self.assertFalse(info.has_update)
+        self.assertIn("SHA-256", info.error)
+
     def test_invalid_update_is_discarded(self):
         with tempfile.TemporaryDirectory() as directory:
             response = UpdateResponse(make_archive(None))

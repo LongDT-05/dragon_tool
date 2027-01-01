@@ -158,5 +158,6 @@
   "timing": {
     "scroll_settle_delay": 0.38
   },
-  "config_schema_version": 12
+  "config_schema_version": 13,
+  "accuracy_mode": "Chuẩn"
 }

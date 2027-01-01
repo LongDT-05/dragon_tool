@@ -69,32 +69,32 @@ class NaturalRuleParser:
     def _extract_star_condition(self, clause_raw: str) -> Tuple[str, Optional[int]]:
         raw_low = (clause_raw or "").lower()
         cn = normalize_vn(clause_raw)
-        has_le = ("<=" in raw_low) or ("<" in raw_low and ">=" not in raw_low) or any(
-            k in cn for k in ("tro xuong", "nho hon", "duoi ", "toi da ")
-        )
-        m_le_num = re.search(r"(\d+)", raw_low if "<" in raw_low else cn)
-        if m_le_num and has_le:
-            val = int(m_le_num.group(1))
-            if ("duoi " in cn or "nho hon" in cn or ("<" in raw_low and "<=" not in raw_low)) and "tro xuong" not in cn and "<=" not in raw_low and "toi da" not in cn:
-                val -= 1
-            if 1 <= val <= 40:
-                return "<=", val
+        operator = re.search(r"(>=|≥|>)\s*(\d+)", raw_low)
+        if re.search(r"[>≥]", raw_low) and operator is None:
             return "invalid", None
-
-        has_ge = (">=" in raw_low) or (">" in raw_low and "<=" not in raw_low) or any(
-            k in cn for k in ("tu ", "tro len", "lon hon", "tren ")
+        has_ge = operator is not None or any(k in cn for k in ("tu ", "tro len", "lon hon", "tren "))
+        m_any_num = (
+            operator
+            if operator is not None
+            else re.search(r"(\d+)\s*sao\b", cn) or re.search(r"(\d+)", cn)
         )
-        m_any_num = re.search(r"(\d+)", raw_low if ">" in raw_low else cn)
         if m_any_num and has_ge:
-            val = int(m_any_num.group(1))
-            if ("tren " in cn or "lon hon" in cn or (">" in raw_low and ">=" not in raw_low)) and "tro len" not in cn and ">=" not in raw_low and "tu " not in cn:
+            digits = m_any_num.group(2 if operator is not None else 1)
+            if len(digits) > 2:
+                return "invalid", None
+            val = int(digits)
+            if (operator is not None and operator.group(1) == ">") or (
+                operator is None and ("tren " in cn or "lon hon" in cn) and "tro len" not in cn and "tu " not in cn
+            ):
                 val += 1
             if 1 <= val <= 40:
                 return ">=", val
             return "invalid", None
 
-        m_eq = re.search(r"(?:dung\s*|=\s*|\(\s*)?(\d+)\s*(?:sao|\*|★)", raw_low if "★" in raw_low else cn)
+        m_eq = re.search(r"(\d+)\s*(?:sao\b|[★⭐*])", raw_low)
         if m_eq:
+            if len(m_eq.group(1)) > 2:
+                return "invalid", None
             val = int(m_eq.group(1))
             if 1 <= val <= 40:
                 return "=", val
@@ -127,6 +127,19 @@ class NaturalRuleParser:
         raw = (text or "").strip()
         if not raw:
             return {"rules": result, "summary": [], "matched_count": 0}
+        normalized = normalize_vn(raw)
+        negated = re.search(r"\b(?:tru|dung (?:ban|cat|giu|chuc phuc|hoa bui)|khong (?:duoc )?(?:ban|cat|giu|chuc phuc|hoa bui))\b", normalized)
+        unsupported_stars = re.search(
+            r"\b(?:duoi|toi da|it hon|khong qua)\s+[0-9]+\b"
+            r"|\b[0-9]+\s*sao\s+tro xuong\b|\b[0-9]+\s+den\s+[0-9]+\s*sao\b",
+            normalized,
+        ) or re.search(r"[<≤]|\b[0-9]+\s*[-–]\s*[0-9]+\s*sao\b", raw)
+        if negated or unsupported_stars:
+            error = (
+                "Hãy ghi rõ từng nhóm rồng cần Bán, Cất hoặc Chúc phúc. Câu có phủ định hoặc ngoại lệ chưa được hỗ trợ."
+                if negated else "Hãy chọn mọi sao, đúng số sao hoặc từ một mức sao trở lên."
+            )
+            return {"rules": result, "summary": [], "matched_count": 0, "error": error}
 
         # Tách câu theo dấu phẩy, xuống dòng VÀ liên từ (còn lại/nhưng/riêng/trừ khi) TRƯỚC khi bỏ dấu
         # để mỗi mệnh đề giữ nguyên ký hiệu '>=', '★' riêng của nó, không rò sang mệnh đề khác!
@@ -148,7 +161,10 @@ class NaturalRuleParser:
             last_action = act
             star_op, star_val = self._extract_star_condition(clause)
             if star_op == "invalid":
-                continue
+                return {
+                    "rules": {"bless": [], "keep": [], "sell": []}, "summary": [], "matched_count": 0,
+                    "error": "Điều kiện sao phải là một số từ 1 đến 40.",
+                }
 
             matched_names: List[str] = []
             # 1. Tìm tên rồng cụ thể trong mệnh đề
@@ -430,6 +446,10 @@ class PairStatsTracker:
         return " × ".join(sorted([n1, n2]))
 
     def record_breed(self, p1: str, p2: str, rarity: str, action: str) -> None:
+        with self._lock:
+            self._record_locked(p1, p2, rarity, action)
+
+    def _record_locked(self, p1, p2, rarity, action):
         key = self.make_pair_key(p1, p2)
         rec = self.data.setdefault(
             key,
@@ -456,6 +476,7 @@ class PairStatsTracker:
         rk = rar_map.get(rarity)
         if rk:
             rec[rk] += 1
+        rec["unknown"] = max(0, rec["breeds"] - sum(rec.get(k, 0) for k in rar_map.values()))
         if action in ("blessed", "bless"):
             rec["blessed"] += 1
         elif action == "keep":

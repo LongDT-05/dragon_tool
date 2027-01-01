@@ -64,7 +64,6 @@ class AdbController:
         custom = (self.custom_adb_path or "").strip()
         if custom:
             if Path(custom).is_file():
-                self._adb_path = custom
                 return custom
             self._adb_path = None
         if self._adb_path and Path(self._adb_path).is_file():

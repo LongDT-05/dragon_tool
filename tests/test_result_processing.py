@@ -82,11 +82,23 @@ class ResultProcessingTests(unittest.TestCase):
         bot.config["dragon_text_rules"] = {"sell": [f"{DRAGON} (>= 23 sao)"]}
         bot.text_matcher.read_name_crop.return_value = f"{DRAGON} 24★"
         bot.ocr_dict.lookup.return_value = DRAGON
+        bot.text_matcher.verify_result_stars = Mock(return_value=True)
 
         self.assertEqual(bot._step_classify_and_act(), BotState.SELECT_PARENTS)
         self.assertEqual(bot.stats.sold, 1)
         self.assertEqual([c.args[0] for c in bot._click_ui.call_args_list], ["btn_sell.png", "btn_sell_confirm.png"])
         bot.text_matcher.read_name_crop.assert_called_once()
+
+    def test_suffix_disagreement_keeps_dragon(self):
+        bot = self.make_bot()
+        bot.config["dragon_text_rules"] = {"sell": [f"{DRAGON} (>= 23 sao)"]}
+        bot.text_matcher.read_name_crop.return_value = f"{DRAGON} 24★"
+        bot.text_matcher.verify_result_stars = Mock(return_value=False)
+
+        self.assertEqual(bot._step_classify_and_act(), BotState.SELECT_PARENTS)
+        self.assertEqual(bot.stats.sold, 0)
+        self.assertEqual(bot.stats.kept, 1)
+        self.assertEqual(bot._click_ui.call_args.args[0], "btn_keep.png")
 
     def test_unknown_sell_does_not_override_a_possible_keep_rule(self):
         bot = self.make_bot()
