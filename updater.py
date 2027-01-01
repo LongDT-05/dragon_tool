@@ -14,13 +14,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
-CURRENT_VERSION = "17.3"
+CURRENT_VERSION = "17.3.1"
 
 DEFAULT_MANIFEST_URL = "https://github.com/LongDT-05/dragon_tool/releases/latest/download/version.json"
 
@@ -115,7 +116,7 @@ def download_and_prepare_update(
 ) -> Path:
     """
     Tải gói cập nhật (Full hoặc Patch siêu nhẹ), giải nén, kiểm tra tính toàn vẹn
-    và tạo script apply_update.bat (tuyệt đối KHÔNG đụng config.json, profiles/ & templates rồng).
+    và tạo kế hoạch cập nhật (tuyệt đối KHÔNG đụng config.json, profiles/ & templates rồng).
     """
     tmp_root = Path(tempfile.mkdtemp(prefix="DaoRong_tool_update_"))
     try:
@@ -179,37 +180,34 @@ def _stage_update(
         raise RuntimeError("Gói cập nhật không hợp lệ (không tìm thấy DaoRong_tool.exe bên trong).")
     src_app_dir = exe_matches[0].parent
 
-    bat_path = tmp_root / "apply_update.bat"
-    app_dir_str = str(app_dir.resolve())
-    src_str = str(src_app_dir.resolve())
-    bat_lines = [
-        "@echo off",
-        "chcp 65001 >nul",
-        "timeout /t 2 /nobreak >nul",
-        # Chỉ chép _internal nếu gói update có chứa _internal (bản Patch nhẹ sẽ bỏ qua bước này!)
-        f'if exist "{src_str}\\_internal" xcopy /E /I /Y "{src_str}\\_internal" "{app_dir_str}\\_internal" >nul || goto failed',
-        f'copy /Y "{src_str}\\DaoRong_tool.exe" "{app_dir_str}\\DaoRong_tool.exe" >nul || goto failed',
-        f'if exist "{src_str}\\app_icon.ico" copy /Y "{src_str}\\app_icon.ico" "{app_dir_str}\\app_icon.ico" >nul || goto failed',
-        f'if exist "{src_str}\\app_icon.png" copy /Y "{src_str}\\app_icon.png" "{app_dir_str}\\app_icon.png" >nul || goto failed',
-        f'if exist "{src_str}\\dragons_db.json" copy /Y "{src_str}\\dragons_db.json" "{app_dir_str}\\dragons_db.json" >nul || goto failed',
-        f'if exist "{src_str}\\templates\\ui" xcopy /E /I /Y "{src_str}\\templates\\ui" "{app_dir_str}\\templates\\ui" >nul || goto failed',
-        f'if exist "{src_str}\\models" xcopy /E /I /Y "{src_str}\\models" "{app_dir_str}\\models" >nul || goto failed',
-        f'start "" "{app_dir_str}\\DaoRong_tool.exe"',
-        f'rmdir /s /q "{tmp_root}"',
-        "exit /b 0",
-        ":failed",
-        f'echo Update failed > "{app_dir_str}\\update-error.log"',
-        "exit /b 1",
-    ]
-    bat_path.write_bytes(("\r\n".join(bat_lines) + "\r\n").encode("utf-8"))
-
+    plan = tmp_root / "plan.json"
+    plan.write_text(json.dumps({
+        "destination": str(app_dir.resolve() / "DaoRong_tool.exe"),
+        "payload": str(src_app_dir.relative_to(tmp_root)),
+        "pid": os.getpid(),
+    }, ensure_ascii=False), encoding="utf-8")
     if progress_cb:
         progress_cb(1.0, "Sẵn sàng áp dụng bản cập nhật!")
-    return bat_path
+    return plan
 
 
-def launch_updater_and_exit(bat_path: Path) -> None:
-    """Chạy script cập nhật ở chế độ ẩn cửa sổ CMD rồi thoát app hiện tại."""
-    flags = 0x08000000 if sys.platform == "win32" else 0
-    subprocess.Popen(["cmd.exe", "/c", str(bat_path)], creationflags=flags)
+def launch_updater_and_exit(plan: Path) -> None:
+    """Wait for the independent worker to start before closing the UI."""
+    if not getattr(sys, "frozen", False):
+        raise OSError("Hãy dùng bản EXE để cập nhật tự động.")
+    app = Path(sys.executable).resolve().parent
+    if (app / ".daorong-update").exists():
+        raise OSError("Còn bản sao lưu từ lần cập nhật trước. Xem update-error.log trước khi tiếp tục.")
+    agent = app / "DaoRong_Update.exe"
+    if agent.resolve() != agent:
+        raise OSError("Đường dẫn cập nhật không hợp lệ.")
+    shutil.copy2(app / "_internal/UpdateAgent.exe", agent)
+    worker = subprocess.Popen([str(agent), str(plan)], cwd=app,
+                              env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+    deadline = time.monotonic() + 30
+    while not (plan.parent / "ready").exists():
+        if worker.poll() is not None or time.monotonic() > deadline:
+            raise OSError("Trình cập nhật không khởi động được. Ứng dụng vẫn đang chạy.")
+        time.sleep(.1)
+    (plan.parent / "apply").touch()
     os._exit(0)

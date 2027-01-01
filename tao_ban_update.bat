@@ -27,7 +27,7 @@ powershell -NoProfile -Command "Compress-Archive -Path 'release\tmp_upd\*' -Dest
 rmdir /s /q "release\tmp_upd"
 
 echo [2/2] Dang tao file release\version.json...
-".venv\Scripts\python.exe" -c "import json, os, pathlib; data={'version': os.environ['NEW_VER'], 'download_url': f'https://github.com/{os.environ[chr(71)+chr(72)+chr(95)+chr(82)+chr(69)+chr(80)+chr(79)]}/releases/latest/download/DaoRong_tool_Update.zip', 'notes': os.environ['NEW_NOTES']}; pathlib.Path('release/version.json').write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')"
+".venv\Scripts\python.exe" -c "import json, os, pathlib, hashlib; data={'sha256':hashlib.sha256(pathlib.Path('release/DaoRong_tool_Update.zip').read_bytes()).hexdigest(), 'version': os.environ['NEW_VER'], 'download_url': f'https://github.com/{os.environ[chr(71)+chr(72)+chr(95)+chr(82)+chr(69)+chr(80)+chr(79)]}/releases/latest/download/DaoRong_tool_Update.zip', 'notes': os.environ['NEW_NOTES']}; pathlib.Path('release/version.json').write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')"
 
 echo.
 echo ============================================================

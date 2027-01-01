@@ -262,6 +262,8 @@ def load_config() -> Dict[str, Any]:
                 if isinstance(loaded, dict):
                     cfg = loaded
         except Exception:
+            if "--smoke-test" in sys.argv:
+                raise
             try:
                 CONFIG_PATH.replace(CONFIG_PATH.with_suffix(".json.corrupt.bak"))
             except Exception:
@@ -315,6 +317,8 @@ def load_config() -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
+    if "--smoke-test" in sys.argv:
+        return
     path = CONFIG_PATH if path is None else path
     temp_path = None
     try:
@@ -389,6 +393,9 @@ class DaoRongStudioV10(ctk.CTk):
         self._refresh_all_lists()
         self._show_page("dashboard")
         if "--smoke-test" not in sys.argv:
+            error_log = BASE_DIR / "update-error.log"
+            if error_log.is_file():
+                self.append_log("[CẢNH BÁO] Lần cập nhật trước gặp lỗi. Xem update-error.log trong thư mục ứng dụng.")
             self._register_hotkeys()
             self._poll_emulator_status()
         if self.config_data.get("auto_check_update", True):
@@ -2245,22 +2252,16 @@ class DaoRongStudioV10(ctk.CTk):
             win.destroy()
             messagebox.showerror("Lỗi cập nhật", error, parent=self)
 
-        def apply_update(bat: Path) -> None:
-            try:
-                launch_updater_and_exit(bat)
-            except OSError as exc:
-                show_error(str(exc))
-
         def worker() -> None:
             try:
-                bat = download_and_prepare_update(
+                plan = download_and_prepare_update(
                     info.download_url, BASE_DIR, expected_sha256=getattr(info, "sha256", ""),
                     progress_cb=lambda r, t: self.after(0, lambda: (bar.set(r), lbl.configure(text=t))),
                 )
+                launch_updater_and_exit(plan)
             except Exception as exc:
                 self.after(0, show_error, str(exc))
                 return
-            self.after(0, apply_update, bat)
 
         threading.Thread(target=worker, daemon=True).start()
 

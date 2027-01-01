@@ -29,6 +29,13 @@ Chạy kiểm tra giao diện trên bản sao có cấu hình mặc định. Ứ
 
 Nhánh `quality/**` và pull request chạy kiểm thử Windows. Quy trình phát hành trên nhánh chính dùng PyInstaller, kiểm tra khởi động EXE rồi tải ZIP và `version.json` lên GitHub Releases. Tăng `CURRENT_VERSION` trong `updater.py` mỗi lần phát hành. Không dùng lại mã phiên bản đã phát hành.
 
-Ứng dụng kiểm tra bản mới khi mở và mỗi giờ nếu bật tự kiểm tra. Người dùng xác nhận trước khi cài. Từ bản 17.3, manifest mới phải có URL HTTPS và trường `sha256` của ZIP. Mã băm giúp phát hiện tệp sai hoặc hỏng. Sao lưu bản cũ trước khi cập nhật vì chưa có hoàn tác tự động.
+Ứng dụng kiểm tra bản mới khi mở và mỗi giờ nếu bật tự kiểm tra. Người dùng xác nhận trước khi cài. Từ bản 17.3, manifest mới phải có URL HTTPS và trường `sha256` của ZIP. Mã băm giúp phát hiện tệp sai hoặc hỏng. Từ bản 17.3.1, trình cập nhật giữ bản cũ trong lúc thay tệp và kiểm tra khởi động. Để nhận trình cập nhật độc lập lần đầu, cài bản đầy đủ có `_internal/UpdateAgent.exe`. Bản vá nhẹ chỉ dùng sau khi đã có thành phần này.
+
+### Khi cập nhật gặp lỗi
+
+- Lỗi chép tệp, lỗi kiểm tra khởi động hoặc lỗi tạo tiến trình sẽ kích hoạt hoàn tác. Mở `update-error.log` để xem nguyên nhân.
+- Nếu còn thư mục `.daorong-update` sau khi bị mất điện hoặc có tệp bị khóa, hãy giữ nguyên thư mục đó. Lần cập nhật kế tiếp sẽ bị chặn để tránh ghi đè dữ liệu khôi phục. Bản cũ của những tệp đã thay nằm trong `.daorong-update/old`.
+- Tính năng này không phát hiện lỗi sau khi ứng dụng đã khởi động thành công. Vẫn nên lưu bản sao cấu hình và ảnh mẫu ở nơi riêng trước khi nâng cấp.
+- Bản 17.2 dùng trình cài cũ cho lần nâng cấp đầu tiên. Khả năng khôi phục chỉ áp dụng cho các lần cập nhật do bản 17.3.1 trở đi thực hiện.
 
 Trước khi phát hành, kiểm tra chọn bố mẹ, đọc kết quả, xem trước hóa bụi, dừng khẩn cấp và tải lâu trên giả lập thật. Không thử bán hoặc hóa bụi trên kho có rồng cần giữ.

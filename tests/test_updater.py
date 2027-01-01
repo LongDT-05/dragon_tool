@@ -1,4 +1,5 @@
 import io
+import json
 from pathlib import Path
 from queue import Queue
 import tempfile
@@ -41,7 +42,7 @@ class StageUpdateTest(unittest.TestCase):
             for script, destination, exe in ((first, "app1", b"first"), (second, "app2", b"second")):
                 contents = script.read_text(encoding="utf-8")
                 resolved_app_dir = (root / destination).resolve()
-                self.assertIn(f'"{resolved_app_dir}\\DaoRong_tool.exe"', contents)
+                self.assertEqual(Path(json.loads(contents)["destination"]), resolved_app_dir / "DaoRong_tool.exe")
                 self.assertNotIn("config.json", contents)
                 self.assertEqual((script.parent / "extracted/bundle/DaoRong_tool.exe").read_bytes(), exe)
 
@@ -115,16 +116,16 @@ class UpdateUiTest(unittest.TestCase):
         self.assertFalse(self.app._update_in_progress)
 
     def test_launch_error_appears_and_clears_update_in_progress(self):
-        bat = Path("apply_update.bat")
+        plan = Path("plan.json")
         with (
             patch("main.ctk"),
             patch("main.messagebox") as dialog,
-            patch("main.download_and_prepare_update", return_value=bat),
+            patch("main.download_and_prepare_update", return_value=plan),
             patch("main.launch_updater_and_exit", side_effect=OSError("Launch failed")) as launch,
         ):
             DaoRongStudioV10._apply_pending_update(self.app)
             self.run_pending_ui_callback()
-        launch.assert_called_once_with(bat)
+        launch.assert_called_once_with(plan)
         dialog.showerror.assert_called_once_with("Lỗi cập nhật", "Launch failed", parent=self.app)
         self.assertFalse(self.app._update_in_progress)
 
