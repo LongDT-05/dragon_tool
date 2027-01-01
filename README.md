@@ -11,6 +11,14 @@
 
 Bộ lọc theo phiên so sánh độ hiếm, sao và màu ảnh. Hai rồng trông giống nhau vẫn có thể bị nhầm. Khóa rồng cần giữ trong game. Khi tắt bộ lọc, cả rồng có từ trước phiên đều có thể được chọn.
 
+## LDPlayer 9 và máy ít RAM
+
+- Bắt đầu với một giả lập. Trong Cài đặt nâng cao, bật **Tiết kiệm CPU** để thu hẹp vùng tìm một số nút trên ADB 16:9. Nếu giao diện game khác hoặc khó tìm nút, tắt tùy chọn và khởi động lại phiên bot.
+- Lần quét đầu mặc định chọn thiết bị đầu tiên. Nếu RAM trống dưới 1,5 GiB và bạn chọn chạy nhiều thiết bị, ứng dụng hỏi lại. Đây là mức cảnh báo, không phải giới hạn giấy phép.
+- Khi mất hình ADB, ứng dụng chờ lần lượt 2, 4, 8, 16 và 30 giây giữa các lần thử. Thời gian chụp ảnh tính riêng. Hết lượt sẽ tạm dừng. Khi đang xử lý kết quả hoặc hóa bụi, ứng dụng tạm dừng để bạn kiểm tra trước khi tiếp tục.
+- Lệnh chạm đã gửi nhưng không có phản hồi sẽ không tự gửi lại. Tính năng theo dõi hình đứng yên không phát hiện được mọi lỗi mạng, nhất là khi game vẫn có hiệu ứng chuyển động.
+- Hai rồng cùng hình có thể khác số sao. Hãy nhập số sao cho từng bố mẹ và kiểm tra lại ảnh khi thay đổi độ phân giải.
+
 ## Phát triển trên Windows
 
 Dùng Python 3.11 trong môi trường ảo riêng.

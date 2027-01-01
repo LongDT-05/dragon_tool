@@ -129,6 +129,22 @@ class MatchResult:
     category: str = ""
 
 
+class AdbFrameUnavailable(RuntimeError):
+    """The current display cannot be verified. Old frames must not be reused."""
+
+
+# ADB landscape coordinates, not LDPlayer window coordinates.
+_ADB_BUTTON_BOUNDS = {
+    "btn_keep.png": (.35, .43, .59, .61),
+    "btn_sell.png": (.16, .43, .40, .61),
+    "btn_bless.png": (.36, .48, .64, .69),
+    "btn_start_breed.png": (.34, .41, .62, .66),
+    "btn_dust.png": (.23, .38, .52, .64),
+    "btn_dust_confirm.png": (.44, .47, .76, .73),
+    "btn_dust_bottle.png": (.17, .02, .39, .24),
+}
+
+
 class VisionEngine:
     def __init__(
         self,
@@ -156,6 +172,7 @@ class VisionEngine:
         self._scaled_cache: Dict[Tuple[str, int, int], np.ndarray] = {}
         self._confirmed_scales: Dict[Tuple[str, int, int], float] = {}
         self._capture_local = threading.local()
+        self.economy_mode = False
 
     @property
     def _sct(self):
@@ -255,7 +272,7 @@ class VisionEngine:
                 time.sleep(0.15)
                 bgr = self.adb.capture_screen(self.adb_serial)
             if bgr is None:
-                raise RuntimeError(f"Không chụp được màn hình từ ADB ({self.adb_serial}). Kiểm tra giả lập đã bật Gỡ lỗi ADB chưa.")
+                raise AdbFrameUnavailable(f"Không chụp được màn hình từ ADB ({self.adb_serial}). Kiểm tra giả lập đã bật Gỡ lỗi ADB chưa.")
             h, w = bgr.shape[:2]
             return bgr, WindowRect(
                 left=0,
@@ -456,12 +473,11 @@ class VisionEngine:
                 yield candidate_scale, base_img
                 continue
             scaled_key = (file_key, nw, nh)
-            candidate = self._scaled_cache.get(scaled_key) if compare_scales else None
+            candidate = self._scaled_cache.get(scaled_key)
             if candidate is None:
                 interp = cv2.INTER_AREA if candidate_scale < 1.0 else cv2.INTER_CUBIC
                 candidate = cv2.resize(base_img, size, interpolation=interp)
-                if compare_scales:
-                    self._cache_scaled(scaled_key, candidate)
+                self._cache_scaled(scaled_key, candidate)
             yield candidate_scale, candidate
 
     def find_template(
@@ -478,6 +494,9 @@ class VisionEngine:
         if screen_bgr is None or rect is None:
             screen_bgr, rect = self.capture_window(rect)
         path = Path(template_path)
+        if (self.economy_mode and self.is_adb_mode and path.parent.name == "ui"
+                and roi_rel is None and 1.73 <= rect.width / max(rect.height, 1) <= 1.82):
+            roi_rel = _ADB_BUTTON_BOUNDS.get(path.name)
         variants = self.iter_template_variants(path, rect, compare_scales=compare_scales)
         primary = next(variants, None)
         if primary is None:

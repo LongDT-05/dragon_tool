@@ -30,6 +30,8 @@ from parent_cards import (
 from ocr_engine import parse_rule_string
 from smart_ai import TrainingDatasetCollector
 from actions import InputController
+from adb_controller import AdbInputUncertain
+from vision import AdbFrameUnavailable
 try:
     from boss_engine import AutoBossRunner
 except ImportError:
@@ -165,6 +167,7 @@ class DaoRongBot:
             dragon_capture_source=str(config.get("dragon_capture_source", "windows")),
             parent_template_meta=config.get("parent_template_meta", {}),
         )
+        self.vision.economy_mode = bool(config.get("economy_mode", False))
         self.input = InputController(
             click_delay=float(config.get("timings", {}).get("click_delay", 0.24)) * self._spd,
             jitter_px=4 if bool(config.get("human_like_input", True)) else 1,
@@ -214,6 +217,7 @@ class DaoRongBot:
         )
         self._game_package = str(config.get("adb_game_package", "") or "").strip()
         self._watchdog_relaunch_count = 0
+        self._last_relaunch = None
 
     @property
     def is_running(self) -> bool:
@@ -713,6 +717,10 @@ class DaoRongBot:
             if cur and cur != self._game_package and any(
                 k in cur.lower() for k in ("launcher", "home", "systemui", "android.desk")
             ):
+                now = time.monotonic()
+                if self._last_relaunch is not None and now - self._last_relaunch < 120:
+                    return False
+                self._last_relaunch = now
                 self._watchdog_relaunch_count += 1
                 self.log(f"🔄 [WATCHDOG 24/7] Phát hiện game bị văng ({cur}) -> Tự mở lại {self._game_package}!")
                 self.notifier.send_async(
@@ -720,8 +728,7 @@ class DaoRongBot:
                 )
                 if self.adb.relaunch_package(self.adb_serial, self._game_package):
                     self.input.sleep_interruptible(12.0, self.should_stop)
-                    self._dismiss_stray_popups(max_clicks=3)
-                    return True
+                    return not self.should_stop() and not self.is_paused
         except Exception:
             pass
         return False
@@ -1090,8 +1097,9 @@ class DaoRongBot:
                 self.input.click(x, y, post_delay=settle, stop_check=self.should_stop)
 
                 confirmed_slot = None
-                for attempt in range(5):
-                    if self.should_stop():
+                attempts = 10 if self.config.get("economy_mode", False) else 5
+                for attempt in range(attempts):
+                    if self.should_stop() or self.is_paused:
                         return None
                     after, after_rect = self.vision.capture_window()
                     if after_rect != rect:
@@ -1115,7 +1123,7 @@ class DaoRongBot:
                                 self.log(f"[CHỌN RỒNG] Đã xác minh rồng {index}{stars_label} vào ô {slot}.")
                                 break
                     confirmed_slot = verified_now
-                    if attempt == 4 or not self.input.sleep_interruptible(0.10, self.should_stop):
+                    if attempt + 1 == attempts or not self.input.sleep_interruptible(0.10, self.should_stop):
                         self.log(f"[CHỌN RỒNG] Thẻ rồng {index} chưa trống đúng vị trí sau cú bấm. Dừng kiểm chứng.")
                         return None
             return [] if not remaining else None
@@ -2237,6 +2245,9 @@ class DaoRongBot:
         return True
 
     def _step_dust_materials(self) -> BotState:
+        if self.is_breed_only:
+            self._trigger_alert_and_pause("Đang bật Chỉ Auto Lai", "Hãy đóng bảng hóa bụi trước khi tiếp tục.")
+            return BotState.OPEN_BREED
         self._set_state(BotState.DUST_MATERIALS)
         resuming_confirmation = self._pending_dust is not None
         if resuming_confirmation and not self._verify_dust_completion():
@@ -2556,6 +2567,8 @@ class DaoRongBot:
         if now - getattr(self, "_wd_last_check", 0.0) < 15.0:
             return
         self._wd_last_check = now
+        if self.should_stop() or self.is_paused:
+            return
         try:
             scr, _ = self.vision.capture_window()
             small = cv2.resize(scr, (160, 90))
@@ -2571,8 +2584,10 @@ class DaoRongBot:
                     "Màn hình game đứng yên quá lâu",
                     f"Màn hình không thay đổi trong {int(wd_sec)} giây (có thể mất mạng hoặc đơ giả lập). Hãy kiểm tra lại game!",
                 )
-        except Exception:
-            pass
+        except AdbFrameUnavailable:
+            raise
+        except Exception as exc:
+            self.log_tech(f"[WATCHDOG] {exc}")
 
     def trigger_boss_now(self) -> None:
         """Yêu cầu bot vào đánh Boss ngay ở điểm dừng an toàn kế tiếp."""
@@ -2580,12 +2595,40 @@ class DaoRongBot:
             self.boss_runner.request_immediate_run()
         self.log("[BOSS] Đã nhận lệnh vào đánh Boss ngay sau lượt hiện tại!")
 
+    def _recover_display(self, state: BotState) -> None:
+        self._cached_result_frame = None
+        self._cached_result_btns.clear()
+        self._pre_identified = None
+        self._need_rescan = True
+        if state in (BotState.CLASSIFY_AND_ACT, BotState.DUST_MATERIALS) or self._pending_dust is not None:
+            self._trigger_alert_and_pause("Mất hình khi xử lý rồng", "Kiểm tra kết quả trong game rồi mới tiếp tục.")
+            return
+        for attempt, delay in enumerate((2, 4, 8, 16, 30), 1):
+            if self.should_stop() or self.is_paused:
+                return
+            self.stats.current_state = f"Chờ hình ADB {attempt}/5"
+            self.on_stats(self.stats)
+            self.log(f"[ADB] Mất hình. Thử lại sau {delay} giây ({attempt}/5).")
+            if self._stop_event.wait(delay) or self.is_paused:
+                return
+            try:
+                self.vision.capture_window()
+            except AdbFrameUnavailable:
+                continue
+            self._wd_last_frame = None
+            self.stats.recoveries += 1
+            self.log("[ADB] Đã có hình. Quét lại màn hình trước khi thao tác.")
+            return
+        self._trigger_alert_and_pause("LDPlayer không phản hồi", "Không lấy được hình sau 5 lần thử. Kiểm tra giả lập và ADB.")
+
     def _run_loop(self) -> None:
         mode_lbl = "Chỉ Auto Lai" if self.is_breed_only else "Lai + Hóa Bụi"
         ctrl_lbl = f"Chạy Ngầm ADB ({self.adb_serial})" if self.input.is_adb_mode else "Chuột Tự Nhiên"
         self.log(f"=== BẮT ĐẦU DaoRong_tool v{CURRENT_VERSION} [{self.account_label}] | {mode_lbl} | {ctrl_lbl} ===")
         state = BotState.OPEN_BREED
         idle = self._timing("loop_idle_delay", 0.10)
+        if self.vision.economy_mode:
+            idle = max(0.25, idle)
 
         handlers = {
             BotState.OPEN_BREED: self._step_open_breed,
@@ -2603,25 +2646,34 @@ class DaoRongBot:
             while not self.should_stop():
                 if not self.wait_if_paused():
                     break
-                if self._need_restart:
-                    self._need_restart = False
-                    self._need_rescan = False
-                    state = self.detect_current_screen(for_restart=True)
-                    continue
-                if self._need_rescan:
-                    self._need_rescan = False
-                    state = self.detect_current_screen(for_restart=False)
-                    continue
+                try:
+                    if self._need_restart:
+                        self._need_restart = False
+                        self._need_rescan = False
+                        state = self.detect_current_screen(for_restart=True)
+                        continue
+                    if self._need_rescan:
+                        self._need_rescan = False
+                        state = self.detect_current_screen(for_restart=False)
+                        continue
 
-                if self.boss_runner is not None and state in (BotState.OPEN_BREED, BotState.SELECT_PARENTS) and self.boss_runner.should_trigger_now():
-                    self.boss_runner.run_boss_session()
-                    state = BotState.OPEN_BREED
-                    continue
+                    if self.boss_runner is not None and state in (BotState.OPEN_BREED, BotState.SELECT_PARENTS) and self.boss_runner.should_trigger_now():
+                        self.boss_runner.run_boss_session()
+                        state = BotState.OPEN_BREED
+                        continue
 
-                state = handlers[state]()
-                self._check_watchdog()
-                self._check_human_break()
-                self.input.sleep_interruptible(idle, self.should_stop)
+                    state = handlers[state]()
+                    self._check_watchdog()
+                    self._check_human_break()
+                    self.input.sleep_interruptible(idle, self.should_stop)
+                except AdbFrameUnavailable:
+                    self._recover_display(state)
+                except AdbInputUncertain as exc:
+                    self._cached_result_frame = None
+                    self._cached_result_btns.clear()
+                    self._pre_identified = None
+                    self._need_rescan = True
+                    self._trigger_alert_and_pause("Cần kiểm tra thao tác ADB", str(exc))
         except Exception as exc:
             self.log(f"[LỖI NGOẠI LỆ] {exc}")
         finally:

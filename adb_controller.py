@@ -24,6 +24,10 @@ from typing import Dict, Tuple, List, Optional, Tuple
 import cv2
 import numpy as np
 
+class AdbInputUncertain(RuntimeError):
+    """An input may have reached Android. Never replay it automatically."""
+
+
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 COMMON_EMULATOR_ADB_PATHS = [
@@ -244,7 +248,7 @@ class AdbController:
             self._close_shell_pipe(serial)
 
     def _run_fast_shell_cmd(self, serial: str, cmd: str, timeout: float = 3.5) -> bool:
-        """Gửi lệnh qua phiên adb shell mở sẵn (bỏ thời gian khởi tạo adb.exe trên Windows). Tự động lùi về _run nếu lỗi."""
+        """Gửi lệnh qua phiên adb shell mở sẵn (bỏ thời gian khởi tạo adb.exe trên Windows). Chỉ dùng đường dự phòng khi chưa gửi lệnh."""
         adb = self.find_adb_executable()
         if not adb:
             return False
@@ -284,19 +288,19 @@ class AdbController:
             try:
                 while not q.empty():
                     q.get_nowait()
-                marker = b"__DR_OK__"
-                proc.stdin.write(f"{cmd}; echo __DR_OK__\n".encode("utf-8"))
+                proc.stdin.write(f"{cmd} && echo __DR_OK__ || echo __DR_FAIL__\n".encode("utf-8"))
                 proc.stdin.flush()
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline:
-                    rem = max(0.05, deadline - time.monotonic())
-                    line = q.get(timeout=rem)
-                    if marker in line:
+                    line = q.get(timeout=max(.01, deadline - time.monotonic())).strip()
+                    if line == b"__DR_OK__":
                         return True
-            except Exception:
+                    if line == b"__DR_FAIL__":
+                        break
+            except (OSError, ValueError, queue.Empty):
                 pass
-        self._close_shell_pipe(serial)
-        return False
+            self._close_shell_pipe(serial)
+            raise AdbInputUncertain(f"{serial}: chưa xác nhận được lệnh chạm. Không bấm lại.")
 
     def tap(self, serial: str, x: int, y: int, jitter_px: int = 4) -> None:
         jx = int(round(random.gauss(0, jitter_px * 0.5))) if jitter_px > 0 else 0
@@ -306,10 +310,13 @@ class AdbController:
         tx, ty = max(1, int(x + jx)), max(1, int(y + jy))
         if self._run_fast_shell_cmd(serial, f"input tap {tx} {ty}", timeout=3.2):
             return
-        proc = self._run(["shell", "input", "tap", str(tx), str(ty)], serial=serial, timeout=3.0)
+        try:
+            proc = self._run(["shell", "input", "tap", str(tx), str(ty)], serial=serial, timeout=3.0)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AdbInputUncertain(f"{serial}: mất phản hồi khi chạm.") from exc
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="ignore").strip() or proc.stdout.decode("utf-8", errors="ignore").strip()
-            raise RuntimeError(f"ADB tap thất bại (code={proc.returncode}): {err or 'device offline'}")
+            raise AdbInputUncertain(f"ADB tap thất bại (code={proc.returncode}): {err or 'device offline'}")
 
     def swipe(
         self,
@@ -327,23 +334,26 @@ class AdbController:
         j_lo = 0.98 if duration_ms >= 1000 else 0.90
         dur = max(120, int(duration_ms * random.uniform(j_lo, 1.08)))
         swipe_timeout = max(8.0, (dur / 1000.0) + 6.0)
-        proc = self._run(
-            [
-                "shell",
-                "input",
-                "swipe",
-                str(_j(x1)),
-                str(_j(y1)),
-                str(_j(x2)),
-                str(_j(y2)),
-                str(dur),
-            ],
-            serial=serial,
-            timeout=swipe_timeout,
-        )
+        try:
+            proc = self._run(
+                [
+                    "shell",
+                    "input",
+                    "swipe",
+                    str(_j(x1)),
+                    str(_j(y1)),
+                    str(_j(x2)),
+                    str(_j(y2)),
+                    str(dur),
+                ],
+                serial=serial,
+                timeout=swipe_timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AdbInputUncertain(f"{serial}: mất phản hồi khi vuốt.") from exc
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="ignore").strip() or proc.stdout.decode("utf-8", errors="ignore").strip()
-            raise RuntimeError(f"ADB swipe thất bại (code={proc.returncode}): {err or 'device offline'}")
+            raise AdbInputUncertain(f"ADB swipe thất bại (code={proc.returncode}): {err or 'device offline'}")
 
     def long_press(self, serial: str, x: int, y: int, duration_ms: int = 1800, jitter_px: int = 2) -> None:
         """Nhấn giữ liên tục tại (x, y) bằng ADB swipe đứng yên (dùng để triệu hồi rồng khi đánh Boss)."""

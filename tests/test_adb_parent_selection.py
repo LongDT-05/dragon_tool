@@ -1,4 +1,5 @@
 import sys
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -67,6 +68,7 @@ class AdbParentSelectionTest(unittest.TestCase):
         bot.log = Mock()
         bot.log_tech = Mock()
         bot.dir_memory = Mock()
+        bot._pause_event = threading.Event()
         bot.should_stop = lambda: False
         bot.wait_if_paused = lambda: True
         bot._check_bag_full = lambda *args: False
