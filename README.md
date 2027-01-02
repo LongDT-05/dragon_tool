@@ -10,6 +10,8 @@ Bảng phiên hiển thị thời gian, số lệnh lai, số lần phục hồi
 
 ## Chạy thử an toàn
 
+Khi bot đang dừng, bật **Cất tất cả** trên trang Điều khiển. Tool chuyển sang **Chỉ Auto Lai**, bỏ qua luật bán, chúc phúc và hành động mặc định. Khi túi đầy, bot tạm dừng. Tắt công tắc để dùng lại luật phân loại.
+
 Để kiểm tra cặp bố mẹ trên bảng lai đang trống, tắt ứng dụng rồi thêm `"review_before_breed": true` vào `config.json`. Chọn **Chỉ Auto Lai** và để rồng lạ ở **Dừng**. Sau khi xác minh hai ô bố mẹ, bot dừng trước nút Lai để bạn đọc chi phí. Tùy chọn này chỉ chặn lệnh lai mới, không tự kiểm tra giá và không ngăn các thao tác với kết quả có sẵn. Đặt lại thành `false` để chạy bình thường.
 
 1. Giải nén vào thư mục riêng và chọn **Chỉ Auto Lai**.

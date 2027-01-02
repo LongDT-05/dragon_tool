@@ -732,7 +732,13 @@ class DaoRongStudioV10(ctk.CTk):
         self._unk_map_from_vn = {v: k for k, v in self._unk_map_to_vn.items()}
         self.var_unknown_vn = tk.StringVar(value=self._unk_map_to_vn.get(self.config_data.get("unknown_dragon_action", "keep"), "Cất"))
         ctk.CTkLabel(r3, text="Rồng lạ:", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["sub"]).pack(side="left", padx=(0, 6))
-        ctk.CTkSegmentedButton(r3, values=["Cất", "Dừng", "Bán"], variable=self.var_unknown_vn, height=26, corner_radius=7, font=ctk.CTkFont("Segoe UI", 11)).pack(side="left")
+        self.unknown_buttons = ctk.CTkSegmentedButton(r3, values=["Cất", "Dừng", "Bán"], variable=self.var_unknown_vn, height=26, corner_radius=7, font=ctk.CTkFont("Segoe UI", 11))
+        self.unknown_buttons.pack(side="left")
+        self.keep_all = tk.BooleanVar(value=bool(self.config_data.get("keep_all_results", False)))
+        ctk.CTkSwitch(r3, text="Cất tất cả", variable=self.keep_all, command=self._on_keep_all,
+                      font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(side="left", padx=16)
+        if self.keep_all.get():
+            self.unknown_buttons.configure(state="disabled")
 
         # Cột phải: Rồng Quý Vừa Nổ (+ 2 nút cài mục tiêu nhanh cho người mới)
         rare_card = ctk.CTkFrame(mid, corner_radius=12, fg_color=C["card"], border_width=1, border_color=C["border"])
@@ -1196,7 +1202,18 @@ class DaoRongStudioV10(ctk.CTk):
     # ------------------------------------------------------------------
     # LOGIC XỬ LÝ CHẾ ĐỘ, ADB ĐA TÀI KHOẢN, LUẬT RỒNG & AI
     # ------------------------------------------------------------------
+    def _on_keep_all(self):
+        if self._active_bots():
+            self.keep_all.set(bool(self.config_data.get("keep_all_results", False)))
+            self.append_log("Hãy dừng phiên trước khi đổi chế độ Cất tất cả.")
+            return
+        self.config_data["keep_all_results"] = self.keep_all.get()
+        self.unknown_buttons.configure(state="disabled" if self.keep_all.get() else "normal")
+        self._on_mode_changed()
+
     def _on_mode_changed(self) -> None:
+        if self.keep_all.get():
+            self.var_bot_mode_vn.set("Chỉ Auto Lai")
         m = self._mode_from_vn.get(self.var_bot_mode_vn.get(), "breed_and_dust")
         self.config_data["bot_mode"] = m
         self._refresh_scope()
@@ -1336,6 +1353,9 @@ class DaoRongStudioV10(ctk.CTk):
         self._refresh_all_lists()
 
     def _quick_goal_setup(self, goal: str) -> None:
+        if self.keep_all.get():
+            self.append_log("Hãy tắt Cất tất cả trước khi đổi mục tiêu.")
+            return
         if goal == "dust":
             self.var_bot_mode_vn.set("Lai + Hóa Bụi")
             self._bulk_add_rarity("Phổ biến", "sell")
@@ -1561,7 +1581,9 @@ class DaoRongStudioV10(ctk.CTk):
         cfg = self.config_data
         mode = cfg.get("bot_mode", "breed_and_dust")
         stock = mode == "dust_only" or not cfg.get("dust_only_session_bred", True)
-        if mode == "breed_only":
+        if cfg.get("keep_all_results"):
+            text, color = "●  Chỉ cất · Tắt bán, chúc phúc và hóa bụi", "green"
+        elif mode == "breed_only":
             text, color = "●  Tắt hóa bụi", "green"
         elif stock:
             text, color = "●  Có thể hóa bụi rồng cũ", "amber"

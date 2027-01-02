@@ -240,7 +240,7 @@ class DaoRongBot:
 
     @property
     def is_breed_only(self) -> bool:
-        return str(self.config.get("bot_mode", "breed_and_dust")) == "breed_only"
+        return bool(self.config.get("keep_all_results", False)) or str(self.config.get("bot_mode", "breed_and_dust")) == "breed_only"
 
     def start(self, restart_from_egg: bool = False) -> None:
         if self.is_running:
@@ -980,6 +980,8 @@ class DaoRongBot:
         return ParentCarousel(viewport, round((right - left) / 4))
 
     def _parent_slot_matches(self, screen: np.ndarray, slot: int, previous: np.ndarray) -> bool:
+        if isinstance(previous, tuple):
+            return any(self._parent_slot_matches(screen, slot, sample) for sample in previous)
         current = self._parent_slot_shape(self._slot_crop_upper(screen, slot, self.vision.is_adb_mode))
         if current is None or compute_frame_similarity(previous, current) < 0.83:
             return False
@@ -997,6 +999,7 @@ class DaoRongBot:
     def _select_parents_dual_fast(self, p1_path: Path, p2_path: Path) -> bool:
         """Select from complete cards and verify each source tile before authorizing breeding."""
         self._verified_parent_slots.clear()
+        self._retry_unstable_pair = False
         if self.should_stop():
             return False
         frame, rect = self.vision.capture_window()
@@ -1111,23 +1114,31 @@ class DaoRongBot:
                     filled = [slot for slot, (was_empty, is_empty) in enumerate(zip(empty_before, empty_after), 1)
                               if was_empty and not is_empty]
                     verified_now = None
+                    reason = "Chưa thấy đúng một ô bố mẹ mới"
                     if len(filled) == 1 and parent_tile_was_emptied(before, card.crop(after)):
                         slot = filled[0]
                         shape = self._parent_slot_shape(self._slot_crop_upper(after, slot, is_adb))
                         unchanged = all(not empty_after[old_slot - 1] and self._parent_slot_matches(after, old_slot, old_shape)
                                         for old_slot, old_shape in self._verified_parent_slots.items())
-                        if shape is not None and unchanged:
+                        reason = "Ô đã chọn trước đó chưa khớp" if not unchanged else "Hình rồng mới chưa ổn định"
+                        if shape is not None:
+                            # The earlier dragon can flap between two valid frames
+                            # of the new one. Require both matches at commit time.
                             verified_now = (slot, shape)
-                            if (confirmed_slot is not None and confirmed_slot[0] == slot
+                            if (unchanged and confirmed_slot is not None and confirmed_slot[0] == slot
                                     and self._parent_slot_matches(after, slot, confirmed_slot[1])):
-                                self._verified_parent_slots[slot] = shape
+                                self._verified_parent_slots[slot] = (confirmed_slot[1], shape)
                                 del remaining[index]
                                 frame = after
                                 self.log(f"[CHỌN RỒNG] Đã xác minh rồng {index}{stars_label} vào ô {slot}.")
                                 break
+                    elif len(filled) == 1:
+                        reason = "Thẻ nguồn chưa trống đúng vị trí"
                     confirmed_slot = verified_now
                     if attempt + 1 == attempts or not self.input.sleep_interruptible(0.10, self.should_stop):
-                        self.log(f"[CHỌN RỒNG] Thẻ rồng {index} chưa trống đúng vị trí sau cú bấm. Dừng kiểm chứng.")
+                        self._retry_unstable_pair = bool(is_adb and verified_now is not None
+                                                         and self._verified_parent_slots)
+                        self.log(f"[CHỌN RỒNG] Rồng {index}: {reason}. Dừng kiểm chứng.")
                         return None
             return [] if not remaining else None
 
@@ -1275,7 +1286,12 @@ class DaoRongBot:
             self.stop()
             return BotState.OPEN_BREED
 
-        if not self._select_parents_dual_fast(p1_path, p2_path):
+        selected = self._select_parents_dual_fast(p1_path, p2_path)
+        if (not selected and getattr(self, "_retry_unstable_pair", False)
+                and self._can_request_breed() and not self._check_bag_full()):
+            self.log("[CHỌN RỒNG] Hình động chưa ổn định. Chọn lại từ hai ô trống một lần.")
+            selected = self._select_parents_dual_fast(p1_path, p2_path)
+        if not selected:
             if self._check_bag_full():
                 return BotState.EXIT_BREED_TO_DUST
             if not self.should_stop():
@@ -1522,6 +1538,9 @@ class DaoRongBot:
 
         pending_bless_keep = getattr(self, "_pending_bless_keep", False)
         action = "bless" if pending_bless_keep else None
+        if self.config.get("keep_all_results", False):
+            action = "keep"
+            self.log("[CHỈ CẤT] Bỏ qua luật bán và chúc phúc.")
         if not pending_bless_keep:
             self._last_identified = ("", "", None)
         name_roi = self._get_result_name_roi()

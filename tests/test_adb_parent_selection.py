@@ -168,6 +168,25 @@ class AdbParentSelectionTest(unittest.TestCase):
         self.assertEqual(bot.stats.requests, 0)
         bot.stop.assert_called_once()
 
+    def test_animation_retry_is_bounded_before_any_breed_request(self):
+        bot = DaoRongBot.__new__(DaoRongBot)
+        bot._can_request_breed = Mock(return_value=True)
+        bot._set_state = bot.log = Mock()
+        bot._check_bag_full = bot.should_stop = Mock(return_value=False)
+        bot.config = {"selected_parent_1": "a", "selected_parent_2": "b"}
+        bot._retry_unstable_pair = True
+        bot._select_parents_dual_fast = Mock(return_value=False)
+        bot._trigger_alert_and_pause = Mock()
+        bot.input = Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot.parents_dir = Path(tmp)
+            for name in ("a", "b"):
+                (bot.parents_dir / name).touch()
+            self.assertEqual(bot._step_select_parents(), BotState.SELECT_PARENTS)
+        self.assertEqual(bot._select_parents_dual_fast.call_count, 2)
+        bot._trigger_alert_and_pause.assert_called_once()
+        bot.input.click.assert_not_called()
+
     def test_stationary_anchors_survive_animated_row(self):
         with patch("bot_engine.compute_frame_diff", return_value=4.0):
             _, selected, taps, _, bot = self._exercise_selection("adb", review=True)

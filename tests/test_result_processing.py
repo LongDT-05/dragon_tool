@@ -65,6 +65,17 @@ class ResultProcessingTests(unittest.TestCase):
         bot.log = bot.log_tech = bot.on_stats = Mock()
         return bot
 
+    def test_keep_all_overrides_preidentified_sale_and_bless_rules(self):
+        bot = self.make_bot()
+        bot.config.update(keep_all_results=True, bot_mode="breed_and_dust",
+                          unknown_dragon_action="sell", dragon_text_rules={"bless": [DRAGON]})
+        bot._pre_identified = ("sell", DRAGON, "", 12, 1.0, None)
+        self.assertTrue(bot.is_breed_only)
+        self.assertEqual(bot._step_classify_and_act(), BotState.SELECT_PARENTS)
+        self.assertEqual([c.args[0] for c in bot._click_ui.call_args_list], ["btn_keep.png"])
+        self.assertEqual(bot.stats.kept, 1)
+        bot.text_matcher.read_name_crop.assert_not_called()
+
     def test_unknown_sell_cannot_bypass_missing_stars(self):
         bot = self.make_bot()
         bot.config["unknown_dragon_action"] = "sell"
