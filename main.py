@@ -13,6 +13,7 @@ import json
 import math
 import time
 from session_health import inspect_display
+from dragon_bag import scan_bag
 import tempfile
 import os
 import re
@@ -617,13 +618,16 @@ class DaoRongStudioV10(ctk.CTk):
         self.session_readout = ctk.CTkLabel(health, text="", text_color=C["text"],
                                             font=ctk.CTkFont("Consolas", 12))
         self.session_readout.grid(row=0, column=1, sticky="w", padx=8, pady=(6, 0))
-        self.probe_readout = ctk.CTkLabel(health, text="Đo ba khung hình ADB, không chạm vào game",
+        self.probe_readout = ctk.CTkLabel(health, text="Chừa 2 ô · Mở Túi chứa rồng trên đảo trứng trước khi bắt đầu",
                                          text_color=C["sub"], font=ctk.CTkFont("Segoe UI", 12))
         self.probe_readout.grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 6))
         self.probe_button = ctk.CTkButton(health, text="Đọc màn hình ADB", width=144, height=34,
                                           fg_color=C["card2"], text_color=C["accent"], hover_color=C["border"],
                                           command=self._probe_adb)
         self.probe_button.grid(row=0, column=2, rowspan=2, padx=12)
+        self.bag_button = ctk.CTkButton(health, text="Quét túi rồng", width=116, height=34,
+                                         command=lambda: self._probe_adb(bag=True))
+        self.bag_button.grid(row=0, column=3, rowspan=2, padx=(0, 12))
         # --- HÀNG 2: CHIA 2 CỘT CÂN ĐỐI (TRÁI 62% CẤU HÌNH CHẠY | PHẢI 38% RỒNG QUÝ) ---
         mid = ctk.CTkFrame(page, fg_color="transparent")
         mid.pack(fill="x", pady=(0, 10))
@@ -742,6 +746,11 @@ class DaoRongStudioV10(ctk.CTk):
                       font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(side="left", padx=16)
         if self.keep_all.get():
             self.unknown_buttons.configure(state="disabled")
+        self.guard_bag = tk.BooleanVar(value=self.config_data.get("guard_bag", True))
+        self.guard_switch = ctk.CTkCheckBox(r3, text="Chừa 2 ô (ADB)", variable=self.guard_bag,
+                                            checkbox_width=18, checkbox_height=18,
+                                            state="normal" if self.keep_all.get() else "disabled")
+        self.guard_switch.pack(side="left")
 
         # Cột phải: Rồng Quý Vừa Nổ (+ 2 nút cài mục tiêu nhanh cho người mới)
         rare_card = ctk.CTkFrame(mid, corner_radius=12, fg_color=C["card"], border_width=1, border_color=C["border"])
@@ -1211,6 +1220,7 @@ class DaoRongStudioV10(ctk.CTk):
             self.append_log("Hãy dừng phiên trước khi đổi chế độ Cất tất cả.")
             return
         self.config_data["keep_all_results"] = self.keep_all.get()
+        self.guard_switch.configure(state="normal" if self.keep_all.get() else "disabled")
         self.unknown_buttons.configure(state="disabled" if self.keep_all.get() else "normal")
         self._on_mode_changed()
 
@@ -1953,6 +1963,7 @@ class DaoRongStudioV10(ctk.CTk):
         self.config_data["bot_mode"] = self._mode_from_vn.get(self.var_bot_mode_vn.get(), "breed_and_dust")
         self.config_data["control_mode"] = self._ctrl_from_vn.get(self.var_ctrl_mode_vn.get(), "windows")
         self.config_data["unknown_dragon_action"] = self._unk_map_from_vn.get(self.var_unknown_vn.get(), "keep")
+        self.config_data["guard_bag"] = self.guard_bag.get()
         self.config_data["speed_preset"] = self._spd_from_vn.get(self.var_speed_vn.get(), "fast")
         self.config_data["island_hops"] = hops_val
         self.config_data["dust_max_star"] = dust_max_val
@@ -2281,6 +2292,11 @@ class DaoRongStudioV10(ctk.CTk):
         clock = f"{uptime//3600:02}:{uptime//60%60:02}:{uptime%60:02}"
         self.session_readout.configure(text=f"{clock}   ·   Lệnh lai {quota}   ·   Phục hồi {retries}   ·   Chạy {len(running)}/{len(active)}")
         if self.multi_bots and active:
+            if len(active) == 1 and getattr(active[0], "bag", None):
+                bot = active[0]
+                free = max(0, bot.bag.free - max(bot.stats.requests, bot.stats.kept))
+                self.probe_readout.configure(text=f"Túi {bot.bag.capacity} ô · Dự kiến trống {free} · Chừa 2 ô",
+                                             text_color=C["amber" if free <= 2 else "accent"])
             if not running:
                 self.lbl_badge.configure(text="Tạm dừng", fg_color="#78350F", text_color="#FDE68A")
                 self.btn_play_pause.configure(text="▶  TIẾP TỤC (Ctrl+Enter)", fg_color=C["green"], text_color="#052E16")
@@ -2288,7 +2304,7 @@ class DaoRongStudioV10(ctk.CTk):
                 self.lbl_state.configure(text=active[0].stats.current_state[:34])
         self.after(1000 if active else 3000, self._refresh_session_panel)
 
-    def _probe_adb(self):
+    def _probe_adb(self, bag=False):
         if self._probe_busy:
             return
         serials = [s for s, v in self.adb_device_vars.items() if v.get()]
@@ -2296,14 +2312,22 @@ class DaoRongStudioV10(ctk.CTk):
             self.probe_readout.configure(text="Dừng bot và chọn đúng một thiết bị ADB để kiểm tra.", text_color=C["amber"])
             return
         self._probe_busy = True
-        self.probe_button.configure(state="disabled", text="Đang đo…")
+        self.bag_button.configure(state="disabled")
+        self.probe_button.configure(state="disabled", text="Đang quét…" if bag else "Đang đo…")
+        if bag:
+            self.probe_readout.configure(text="Đang lật trang túi rồng · Vui lòng không chạm vào game")
         def finish(text, color):
             self._probe_busy = False
+            self.bag_button.configure(state="normal")
             self.probe_button.configure(state="normal", text="Đọc màn hình ADB")
             self.probe_readout.configure(text=text, text_color=C[color])
             self.append_log("[ĐỌC ADB] " + text)
         def worker():
             try:
+                if bag:
+                    report = scan_bag(self.adb_ctrl, serials[0])
+                    self.after(0, finish, report.summary(), "accent" if report.budget else "amber")
+                    return
                 result = inspect_display(self.adb_ctrl, serials[0], TEMPLATES_DIR / "ui")
                 text = f"{result.width}×{result.height}   ·   {result.latency_ms} ms/ảnh   ·   {result.screen}"
                 color = "amber" if result.latency_ms > 500 or result.screen.startswith("Chưa") else "accent"

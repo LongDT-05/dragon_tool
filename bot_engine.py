@@ -31,6 +31,7 @@ from ocr_engine import parse_rule_string
 from smart_ai import TrainingDatasetCollector
 from actions import InputController
 from session_health import limit_reason
+from dragon_bag import scan_bag, RESERVE
 from copy import deepcopy
 from adb_controller import AdbInputUncertain
 from vision import AdbFrameUnavailable
@@ -213,6 +214,7 @@ class DaoRongBot:
         self._pending_dust: Optional[PendingDust] = None
         self.dataset_collector = TrainingDatasetCollector(self.base_dir / "ai_dataset")
         self._verified_parent_slots = {}
+        self.bag = None
         self.yolo = shared_yolo if shared_yolo is not None else YoloLevel2Vision(self.base_dir / "models")
         self.notifier = AlertNotifier(
             discord_webhook=config.get("discord_webhook", ""),
@@ -1267,7 +1269,19 @@ class DaoRongBot:
             self.log(f"[CHỌN RỒNG] Chưa xác minh được rồng {index} ({path.stem}{detail}, khớp cao nhất {best_seen[index]:.2f}).")
         return False
 
+    def _bag_limit(self):
+        bag = getattr(self, "bag", None)
+        if bag is None:
+            return False
+        remaining = bag.free - max(self.stats.requests, self.stats.kept)
+        if remaining > RESERVE:
+            return False
+        self._trigger_alert_and_pause("Túi rồng gần đầy", f"Chừa {RESERVE} ô. Kiểm tra túi trước phiên mới.")
+        return True
+
     def _can_request_breed(self) -> bool:
+        if self._bag_limit():
+            return False
         reason = limit_reason(self.config, self.stats.started_at, self.stats.requests,
                               self.stats.breeds, time.monotonic())
         if reason:
@@ -1886,6 +1900,8 @@ class DaoRongBot:
         return BotState.SELECT_PARENTS
 
     def _check_auto_stop_conditions(self, id_name: str, id_rarity: str, id_stars: Optional[int]) -> None:
+        if self._bag_limit():
+            return
         cfg_stop = self.config.get("auto_stop", {})
         if not cfg_stop.get("enabled", False):
             return
@@ -2720,6 +2736,24 @@ class DaoRongBot:
         }
 
         try:
+            if self.config.get("guard_bag") and self.config.get("keep_all_results"):
+                if not self.input.is_adb_mode:
+                    self.log("[TÚI] Cần chế độ Chạy Ngầm ADB để quét túi.")
+                    return
+                self.stats.current_state = "Đang quét túi rồng"
+                self.log("[TÚI] Đang kiểm tra các trang. Không thao tác trong game.")
+                try:
+                    self.bag = scan_bag(self.adb, self.adb_serial,
+                                        lambda: self.should_stop() or self.is_paused, close=True)
+                except Exception as error:
+                    self.log(f"[TÚI] Dừng trước khi lai. {error}")
+                    if not self.should_stop() and not self.is_paused:
+                        self._trigger_alert_and_pause("Chưa đọc được túi", str(error))
+                    return
+                self.log("[TÚI] " + self.bag.summary())
+                if not self.bag.budget:
+                    self._bag_limit()
+                    return
             while not self.should_stop():
                 if not self.wait_if_paused():
                     break
