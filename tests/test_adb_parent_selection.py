@@ -145,7 +145,11 @@ class AdbParentSelectionTest(unittest.TestCase):
                 return real_match(path, **kwargs)
 
             def wait_for_button(*args, **kwargs):
-                if change_upper:
+                if change_upper == "transient":
+                    selected[0] = 4
+                    stale.append(frame())
+                    selected[0] = 1
+                elif change_upper:
                     selected[0] = 4
                 return SimpleNamespace(found=True)
 
@@ -193,6 +197,11 @@ class AdbParentSelectionTest(unittest.TestCase):
         self.assertEqual(selected, [1], bot.log.call_args_list)
         self.assertEqual(len(taps), 1)
         self.assertEqual(state, BotState.SELECT_PARENTS)
+
+    def test_transient_animation_rechecks_without_reselecting(self):
+        state, _, taps, _, bot = self._exercise_selection("adb", change_upper="transient")
+        self.assertEqual(state, BotState.WAIT_BREED_RESULT, bot.log.call_args_list)
+        self.assertEqual(len(taps), 3)
 
     def test_fresh_frame_must_still_show_verified_pair_before_breed(self):
         state, selected, taps, _, bot = self._exercise_selection("adb", change_upper=True)

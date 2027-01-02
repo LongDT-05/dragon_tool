@@ -1297,9 +1297,21 @@ class DaoRongBot:
         if self.should_stop():
             return BotState.OPEN_BREED
         screen, rect = self.vision.capture_window()
-        if not self._selected_pair_still_present(screen, rect):
-            self._trigger_alert_and_pause("Ô bố mẹ đã thay đổi", "Cần xác minh lại cả hai rồng trước khi lai.")
-            return BotState.SELECT_PARENTS
+        # Wing and flame animations may obscure an otherwise unchanged pair.
+        # Re-read only, preserving both original signatures and thresholds.
+        for attempt in range(4):
+            if self._selected_pair_still_present(screen, rect):
+                break
+            if (attempt == 3 or not self.vision.is_adb_mode
+                    or self._count_empty_parent_slots(screen, rect) != (False, False)):
+                self._trigger_alert_and_pause("Ô bố mẹ đã thay đổi", "Cần xác minh lại cả hai rồng trước khi lai.")
+                return BotState.SELECT_PARENTS
+            if not self.input.sleep_interruptible(0.15, self.should_stop):
+                return BotState.SELECT_PARENTS
+            screen, new_rect = self.vision.capture_window()
+            if new_rect != rect:
+                self._trigger_alert_and_pause("Khung hình thay đổi", "Kiểm tra lại độ phân giải giả lập.")
+                return BotState.SELECT_PARENTS
         res = self.vision.find_template(
             sb_path, threshold=threshold, roi_rel=sb_roi,
             screen_bgr=screen, rect=rect, **scale_options,
