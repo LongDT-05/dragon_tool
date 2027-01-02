@@ -10,6 +10,8 @@ Bảng phiên hiển thị thời gian, số lệnh lai, số lần phục hồi
 
 ## Chạy thử an toàn
 
+Để kiểm tra cặp bố mẹ trên bảng lai đang trống, tắt ứng dụng rồi thêm `"review_before_breed": true` vào `config.json`. Chọn **Chỉ Auto Lai** và để rồng lạ ở **Dừng**. Sau khi xác minh hai ô bố mẹ, bot dừng trước nút Lai để bạn đọc chi phí. Tùy chọn này chỉ chặn lệnh lai mới, không tự kiểm tra giá và không ngăn các thao tác với kết quả có sẵn. Đặt lại thành `false` để chạy bình thường.
+
 1. Giải nén vào thư mục riêng và chọn **Chỉ Auto Lai**.
 2. Chọn lại hai mẫu bố mẹ. Có thể nhập số sao 1–99 cho từng thẻ hoặc để trống.
 3. Đặt **Rồng lạ** thành **Dừng** hoặc **Cất**. Dùng **Thử đọc rồng** để kiểm tra tên và sao.

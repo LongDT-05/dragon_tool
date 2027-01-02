@@ -29,7 +29,7 @@ finally:
 
 
 class AdbParentSelectionTest(unittest.TestCase):
-    def _exercise_selection(self, mode, *, wrong_tap=False, change_upper=False, stars=(23, 24)):
+    def _exercise_selection(self, mode, *, wrong_tap=False, change_upper=False, stars=(23, 24), review=False):
         rect = WindowRect(0 if mode == "adb" else 321, 0 if mode == "adb" else 197, 1280, 720)
         viewport = (253, 475, 700, 588)
         pitch = 112
@@ -151,8 +151,25 @@ class AdbParentSelectionTest(unittest.TestCase):
 
             bot.vision.find_template = match
             bot.vision.wait_for_template = wait_for_button
+            if review:
+                bot.config["review_before_breed"] = True
+                bot.stop = Mock()
             state = bot._step_select_parents()
         return state, selected, taps, gestures, bot
+
+    def test_review_stops_after_parents_without_spending(self):
+        _, selected, taps, _, bot = self._exercise_selection("adb", review=True)
+        self.assertEqual(selected, [1, 0])
+        self.assertEqual(len(taps), 2)
+        self.assertEqual(bot.stats.requests, 0)
+        bot.stop.assert_called_once()
+
+    def test_stationary_anchors_survive_animated_row(self):
+        with patch("bot_engine.compute_frame_diff", return_value=4.0):
+            _, selected, taps, _, bot = self._exercise_selection("adb", review=True)
+        self.assertEqual(selected, [1, 0], bot.log.call_args_list)
+        self.assertEqual(len(taps), 2)
+        bot.stop.assert_called_once()
 
     def test_clipped_23_star_card_is_aligned_and_selected_after_24_in_both_modes(self):
         for mode in ("adb", "windows"):

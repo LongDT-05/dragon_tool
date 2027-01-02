@@ -1148,8 +1148,13 @@ class DaoRongBot:
                     return False, None
                 # ADB can deliver an old screenshot immediately after a gesture.
                 moved = compute_frame_diff(before[row], next_frame[row]) > 1.2
-                settled = previous is not None and compute_frame_diff(previous[row], next_frame[row]) < 1.2
-                if settled and (moved or attempt >= 2):
+                # Animated dragons can change between slow ADB captures even
+                # when the cards have stopped. Require stationary anchors.
+                settled = previous is not None and (
+                    compute_frame_diff(previous[row], next_frame[row]) < 1.2
+                    or carousel.measure_shift(previous, next_frame) == 0
+                )
+                if settled and (attempt >= 2 or (moved and carousel.measure_shift(before, next_frame) != 0)):
                     frame = next_frame
                     return True, carousel.measure_shift(before, frame)
                 previous = next_frame
@@ -1305,6 +1310,10 @@ class DaoRongBot:
         if self.should_stop():
             return BotState.OPEN_BREED
         if not self._can_request_breed():
+            return BotState.SELECT_PARENTS
+        if self.config.get("review_before_breed", False):
+            self.log("[KIỂM TRA] Đã chọn bố mẹ. Dừng trước khi lai để kiểm tra chi phí.")
+            self.stop()
             return BotState.SELECT_PARENTS
         # Reserve before sending. A lost acknowledgement must not buy another turn.
         self.stats.requests += 1
