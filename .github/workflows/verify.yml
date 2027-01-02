@@ -1,0 +1,27 @@
+name: Verify Windows
+on:
+  pull_request:
+  push:
+    branches: ['quality/**']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install -r requirements.txt ruff
+      - run: ruff check --select F821,F822,F823 .
+      - run: python -m unittest discover -s tests -v
+      - name: Test packaged application and rollback without publishing
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./.github/package-windows.ps1

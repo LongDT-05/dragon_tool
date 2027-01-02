@@ -1,4 +1,5 @@
 import sys
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ try:
         sys.modules[name] = None
     import vision as vision_module
     from adb_controller import AdbController
-    from bot_engine import BotState, DaoRongBot
+    from bot_engine import BotState, BotStats, DaoRongBot
     from carousel import ParentCarousel
     from parent_cards import parent_star_digits
     from vision import VisionEngine, WindowRect, imread_unicode
@@ -28,7 +29,15 @@ finally:
 
 
 class AdbParentSelectionTest(unittest.TestCase):
-    def _exercise_selection(self, mode, *, wrong_tap=False, change_upper=False, stars=(23, 24)):
+    def test_idle_motion_is_vertical_and_bounded(self):
+        sample = np.random.default_rng(7).integers(0, 255, (64, 48, 3), dtype=np.uint8)
+        for dy in (-2, -1, 0, 1, 2):
+            self.assertTrue(DaoRongBot._same_parent_sprite(sample, np.roll(sample, dy, axis=0)))
+        self.assertFalse(DaoRongBot._same_parent_sprite(sample, np.roll(sample, 3, axis=0)))
+        self.assertFalse(DaoRongBot._same_parent_sprite(sample, np.roll(sample, 2, axis=1)))
+        self.assertFalse(DaoRongBot._same_parent_sprite(sample, sample[:, :, ::-1]))
+
+    def _exercise_selection(self, mode, *, wrong_tap=False, change_upper=False, stars=(23, 24), review=False, warning=False):
         rect = WindowRect(0 if mode == "adb" else 321, 0 if mode == "adb" else 197, 1280, 720)
         viewport = (253, 475, 700, 588)
         pitch = 112
@@ -58,6 +67,7 @@ class AdbParentSelectionTest(unittest.TestCase):
             numeric_images[index] = parent_star_digits(tile).copy()
 
         bot = DaoRongBot.__new__(DaoRongBot)
+        bot.stats = BotStats()
         bot._verified_parent_slots = {}
         bot._spd = 1.0
         bot._mode_key = mode
@@ -67,6 +77,7 @@ class AdbParentSelectionTest(unittest.TestCase):
         bot.log = Mock()
         bot.log_tech = Mock()
         bot.dir_memory = Mock()
+        bot._pause_event = threading.Event()
         bot.should_stop = lambda: False
         bot.wait_if_paused = lambda: True
         bot._check_bag_full = lambda *args: False
@@ -117,6 +128,11 @@ class AdbParentSelectionTest(unittest.TestCase):
             if wrong_tap and len(selected) == 1:
                 index = 2
             selected.append(index)
+            if warning and len(selected) == 1:
+                covered = frame()
+                covered[499:576,200:350] = 45
+                covered[520:525,220:330] = 255
+                stale.extend([covered] * 10)
 
         def drag(x1, y1, x2, y2, **kwargs):
             nonlocal shift
@@ -142,14 +158,60 @@ class AdbParentSelectionTest(unittest.TestCase):
                 return real_match(path, **kwargs)
 
             def wait_for_button(*args, **kwargs):
-                if change_upper:
+                if change_upper == "transient":
+                    selected[0] = 4
+                    stale.append(frame())
+                    selected[0] = 1
+                elif change_upper:
                     selected[0] = 4
                 return SimpleNamespace(found=True)
 
             bot.vision.find_template = match
             bot.vision.wait_for_template = wait_for_button
+            if review:
+                bot.config["review_before_breed"] = True
+                bot.stop = Mock()
             state = bot._step_select_parents()
         return state, selected, taps, gestures, bot
+
+    def test_warning_after_tap_does_not_repeat_selection(self):
+        state, selected, taps, _, bot = self._exercise_selection("adb", warning=True)
+        self.assertEqual(state, BotState.WAIT_BREED_RESULT, bot.log.call_args_list)
+        self.assertEqual(selected, [1, 0])
+        self.assertEqual(len(taps), 3)
+
+    def test_review_stops_after_parents_without_spending(self):
+        _, selected, taps, _, bot = self._exercise_selection("adb", review=True)
+        self.assertEqual(selected, [1, 0])
+        self.assertEqual(len(taps), 2)
+        self.assertEqual(bot.stats.requests, 0)
+        bot.stop.assert_called_once()
+
+    def test_animation_retry_is_bounded_before_any_breed_request(self):
+        bot = DaoRongBot.__new__(DaoRongBot)
+        bot._can_request_breed = Mock(return_value=True)
+        bot._set_state = bot.log = Mock()
+        bot._check_bag_full = bot.should_stop = Mock(return_value=False)
+        bot.config = {"selected_parent_1": "a", "selected_parent_2": "b"}
+        bot._retry_unstable_pair = True
+        bot._select_parents_dual_fast = Mock(return_value=False)
+        bot._trigger_alert_and_pause = Mock()
+        bot.input = Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            bot.parents_dir = Path(tmp)
+            for name in ("a", "b"):
+                (bot.parents_dir / name).touch()
+            self.assertEqual(bot._step_select_parents(), BotState.SELECT_PARENTS)
+        self.assertEqual(bot._select_parents_dual_fast.call_count, 2)
+        bot._trigger_alert_and_pause.assert_called_once()
+        bot.input.click.assert_not_called()
+
+    def test_stationary_anchors_survive_animated_row(self):
+        with patch("bot_engine.compute_frame_diff", return_value=4.0):
+            _, selected, taps, _, bot = self._exercise_selection("adb", review=True)
+        self.assertEqual(selected, [1, 0], bot.log.call_args_list)
+        self.assertEqual(len(taps), 2)
+        bot.stop.assert_called_once()
 
     def test_clipped_23_star_card_is_aligned_and_selected_after_24_in_both_modes(self):
         for mode in ("adb", "windows"):
@@ -173,6 +235,11 @@ class AdbParentSelectionTest(unittest.TestCase):
         self.assertEqual(selected, [1], bot.log.call_args_list)
         self.assertEqual(len(taps), 1)
         self.assertEqual(state, BotState.SELECT_PARENTS)
+
+    def test_transient_animation_rechecks_without_reselecting(self):
+        state, _, taps, _, bot = self._exercise_selection("adb", change_upper="transient")
+        self.assertEqual(state, BotState.WAIT_BREED_RESULT, bot.log.call_args_list)
+        self.assertEqual(len(taps), 3)
 
     def test_fresh_frame_must_still_show_verified_pair_before_breed(self):
         state, selected, taps, _, bot = self._exercise_selection("adb", change_upper=True)

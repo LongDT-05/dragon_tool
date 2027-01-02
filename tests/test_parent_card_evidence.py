@@ -4,10 +4,34 @@ import cv2
 import numpy as np
 
 from ocr_engine import DragonTextMatcher
-from parent_cards import parent_star_digits, parent_tile_was_emptied, terminal_gap
+from parent_cards import find_parent_cards, parent_star_digits, parent_tile_was_emptied, terminal_gap
 
 
 class ParentCardEvidenceTest(unittest.TestCase):
+    def test_badge_grid_corrects_small_viewport_error(self):
+        frame = np.full((145, 510, 3), (42, 70, 35), np.uint8)
+        for slot in range(4):
+            x = 20 + 113*slot
+            cv2.ellipse(frame, (x+93, 24), (10, 8), 0, 0, 360, (0, 234, 255), -1)
+        cards = find_parent_cards(frame, (25, 10, 468, 122), 111)
+        self.assertEqual(len(cards), 4)
+        for i, card in enumerate(cards):
+            self.assertTrue(card.complete)
+            self.assertLessEqual(abs(card.left - (20 + i*113)), 2)
+
+    def test_wide_sprite_requires_empty_background_and_footer(self):
+        empty = np.full((112, 112, 3), (77, 95, 39), np.uint8)
+        empty[:4] = 25
+        empty[-6:] = 130
+        filled = empty.copy()
+        cv2.circle(filled, (92, 14), 8, (5, 214, 248), -1)
+        filled[32:83, :] = (40, 75, 209)
+        self.assertTrue(parent_tile_was_emptied(filled, empty))
+        obscured = empty.copy()
+        obscured[22:93, :] = 40
+        self.assertFalse(parent_tile_was_emptied(filled, obscured))
+
+
     def test_ocr_reads_the_star_number_without_the_yellow_icon(self):
         matcher = DragonTextMatcher()
         self.assertTrue(matcher.is_available)

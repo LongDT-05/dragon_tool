@@ -8,10 +8,13 @@ Nâng cấp v3.0:
 """
 
 from __future__ import annotations
+from typing import Iterator
+from collections import OrderedDict
 
 import ctypes
 import sys
 import time
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -127,6 +130,22 @@ class MatchResult:
     category: str = ""
 
 
+class AdbFrameUnavailable(RuntimeError):
+    """The current display cannot be verified. Old frames must not be reused."""
+
+
+# ADB landscape coordinates, not LDPlayer window coordinates.
+_ADB_BUTTON_BOUNDS = {
+    "btn_keep.png": (.35, .43, .59, .61),
+    "btn_sell.png": (.16, .43, .40, .61),
+    "btn_bless.png": (.36, .48, .64, .69),
+    "btn_start_breed.png": (.34, .41, .62, .66),
+    "btn_dust.png": (.23, .38, .52, .64),
+    "btn_dust_confirm.png": (.44, .47, .76, .73),
+    "btn_dust_bottle.png": (.17, .02, .39, .24),
+}
+
+
 class VisionEngine:
     def __init__(
         self,
@@ -150,10 +169,22 @@ class VisionEngine:
         self.adb_serial = adb_serial
         self.dragon_capture_source = dragon_capture_source
         self.parent_template_meta = dict(parent_template_meta or {})
-        self._template_cache: Dict[str, Tuple[float, np.ndarray]] = {}
-        self._scaled_cache: Dict[Tuple[str, int, int], np.ndarray] = {}
+        self._template_cache = OrderedDict()
+        self._scaled_cache = OrderedDict()
+        self._watch_sample = None
         self._confirmed_scales: Dict[Tuple[str, int, int], float] = {}
-        self._sct = mss.mss() if mss is not None else None
+        self._capture_local = threading.local()
+        self.economy_mode = False
+
+    @property
+    def _sct(self):
+        """Keep Windows capture handles on their owning thread, never on ADB."""
+        if mss is None or self.is_adb_mode:
+            return None
+        if not hasattr(self._capture_local, "session"):
+            factory = getattr(mss, "MSS", None) or mss.mss
+            self._capture_local.session = factory()
+        return self._capture_local.session
 
     @property
     def is_adb_mode(self) -> bool:
@@ -183,6 +214,7 @@ class VisionEngine:
         self._template_cache.clear()
         self._scaled_cache.clear()
         self._confirmed_scales.clear()
+        self._watch_sample = None
 
     def get_virtual_screen(self) -> WindowRect:
         """Lấy khung toàn bộ các màn hình đang kết nối (hỗ trợ 2–3 màn hình & tọa độ âm)."""
@@ -243,8 +275,12 @@ class VisionEngine:
                 time.sleep(0.15)
                 bgr = self.adb.capture_screen(self.adb_serial)
             if bgr is None:
-                raise RuntimeError(f"Không chụp được màn hình từ ADB ({self.adb_serial}). Kiểm tra giả lập đã bật Gỡ lỗi ADB chưa.")
+                raise AdbFrameUnavailable(f"Không chụp được màn hình từ ADB ({self.adb_serial}). Kiểm tra giả lập đã bật Gỡ lỗi ADB chưa.")
             h, w = bgr.shape[:2]
+            if self.economy_mode:
+                now = time.monotonic()
+                if self._watch_sample is None or now - self._watch_sample[0] >= 2:
+                    self._watch_sample = (now, cv2.resize(bgr, (160, 90)))
             return bgr, WindowRect(
                 left=0,
                 top=0,
@@ -282,6 +318,29 @@ class VisionEngine:
             return screen_bgr[y1:y2, x1:x2], ox + x1, oy + y1
         return screen_bgr, ox, oy
 
+    def watchdog_thumbnail(self):
+        # Only for liveness checks. Never use a sampled frame for input.
+        sample = self._watch_sample
+        if self.economy_mode and self.is_adb_mode and sample is not None and time.monotonic() - sample[0] < 2:
+            return sample[1]
+        return cv2.resize(self.capture_window()[0], (160, 90))
+
+    def _cache_image(self, cache, key, value):
+        # Each cache has its own pixel budget. Only count on insertion.
+        limit = (8 if self.economy_mode else 24) * 1024**2
+        def size(entry):
+            return (entry[1] if isinstance(entry, tuple) else entry).nbytes
+        cache.pop(key, None)
+        if size(value) > limit:
+            return
+        total = sum(map(size, cache.values())) + size(value)
+        while cache and (len(cache) >= 256 or total > limit):
+            total -= size(cache.popitem(last=False)[1])
+        cache[key] = value
+
+    def _cache_scaled(self, key, image):
+        self._cache_image(self._scaled_cache, key, image)
+
     def _resolve_template_ref(self, p: Path) -> Tuple[int, int, str]:
         """Trả về (ref_w, ref_h, source) cho từng mẫu (ưu tiên metadata riêng của từng ảnh bố mẹ)."""
         if p.parent.name.lower() == "ui":
@@ -302,11 +361,12 @@ class VisionEngine:
         cached = self._template_cache.get(key)
         if cached is not None and cached[0] == mtime:
             base_img = cached[1]
+            self._template_cache.move_to_end(key)
         else:
             base_img = imread_unicode(p)
             if base_img is None:
                 return None
-            self._template_cache[key] = (mtime, base_img)
+            self._cache_image(self._template_cache, key, (mtime, base_img))
             # Xóa cache scaled cũ của file này
             for sk in [k for k in self._scaled_cache if k[0] == key]:
                 del self._scaled_cache[sk]
@@ -332,10 +392,12 @@ class VisionEngine:
                 nh = max(6, int(round(bh * sy)))
                 skey = (key, nw, nh)
                 scaled = self._scaled_cache.get(skey)
+                if scaled is not None:
+                    self._scaled_cache.move_to_end(skey)
                 if scaled is None:
                     interp = cv2.INTER_AREA if (sx < 1.0 or sy < 1.0) else cv2.INTER_CUBIC
                     scaled = cv2.resize(base_img, (nw, nh), interpolation=interp)
-                    self._scaled_cache[skey] = scaled
+                    self._cache_scaled(skey, scaled)
                 return scaled
 
         return base_img
@@ -377,6 +439,76 @@ class VisionEngine:
             )
         return MatchResult(found=False, name=name, score=score, category=category)
 
+    def iter_template_variants(
+        self,
+        template_path: str | Path,
+        rect: WindowRect,
+        *,
+        compare_scales: bool = False,
+    ) -> Iterator[Tuple[Optional[float], np.ndarray]]:
+        """Trả ảnh cỡ tham chiếu trước, rồi thử các cỡ khác nếu cần."""
+        path = Path(template_path)
+        tmpl = self._load_template(path, target_rect=rect)
+        if tmpl is None:
+            return
+        yield None, tmpl
+        if not self.auto_scale:
+            return
+
+        eff_ref = self.reference_size if path.parent.name.lower() == "ui" else self.dragon_reference_size
+        if eff_ref[0] > 200 and eff_ref[1] > 200:
+            rw, rh = float(eff_ref[0]), float(eff_ref[1])
+            if self.is_adb_mode and rw > 600 and rh > 400:
+                rw -= 36.0
+                rh -= 36.0
+            sx = rect.width / max(200.0, rw)
+            sy = rect.height / max(200.0, rh)
+            scale = (sx + sy) / 2.0
+            mults = (0.97, 1.03, 0.94, 1.06, 0.85, 1.15, 0.80, 1.25)
+        else:
+            # Chưa có cỡ gốc: thử các tỷ lệ thường gặp.
+            scale = 1.0
+            mults = (0.80, 1.25, 0.90, 1.10, 0.75, 1.30)
+
+        base_img = self._load_template(path)
+        if base_img is None:
+            return
+        bh, bw = base_img.shape[:2]
+        file_key = str(path.resolve())
+        scale_list = [scale * mult for mult in mults]
+        if compare_scales:
+            # Cỡ tham chiếu có thể khác với cỡ lúc chụp mẫu.
+            scale_list = [1.0, scale] + scale_list
+        elif all(abs(sc - 1.0) > 0.02 for sc in scale_list):
+            scale_list.append(1.0)
+        cached_scale = self._confirmed_scales.get((file_key, rect.width, rect.height))
+        if cached_scale is not None:
+            scale_list.insert(0, cached_scale)
+
+        tried_sizes = {(tmpl.shape[1], tmpl.shape[0])}
+        for candidate_scale in scale_list:
+            if candidate_scale == 1.0:
+                nw, nh = bw, bh
+            else:
+                nw = max(6, int(round(bw * candidate_scale)))
+                nh = max(6, int(round(bh * candidate_scale)))
+            size = (nw, nh)
+            if size in tried_sizes:
+                continue
+            tried_sizes.add(size)
+            if size == (bw, bh):
+                yield candidate_scale, base_img
+                continue
+            scaled_key = (file_key, nw, nh)
+            candidate = self._scaled_cache.get(scaled_key)
+            if candidate is not None:
+                self._scaled_cache.move_to_end(scaled_key)
+            if candidate is None:
+                interp = cv2.INTER_AREA if candidate_scale < 1.0 else cv2.INTER_CUBIC
+                candidate = cv2.resize(base_img, size, interpolation=interp)
+                self._cache_scaled(scaled_key, candidate)
+            yield candidate_scale, candidate
+
     def find_template(
         self,
         template_path: str | Path,
@@ -384,59 +516,43 @@ class VisionEngine:
         roi_rel: Optional[List[float]] = None,
         screen_bgr: Optional[np.ndarray] = None,
         rect: Optional[WindowRect] = None,
+        *,
+        compare_scales: bool = False,
     ) -> MatchResult:
+        """So thêm các tỷ lệ hợp lý khi tìm thẻ cần xác minh trước khi bấm."""
         if screen_bgr is None or rect is None:
             screen_bgr, rect = self.capture_window(rect)
-        tmpl = self._load_template(template_path, target_rect=rect)
-        name = Path(template_path).stem
-        if tmpl is None:
-            return MatchResult(found=False, name=name, score=0.0)
+        path = Path(template_path)
+        if (self.economy_mode and self.is_adb_mode and path.parent.name == "ui"
+                and roi_rel is None and 1.73 <= rect.width / max(rect.height, 1) <= 1.82):
+            roi_rel = _ADB_BUTTON_BOUNDS.get(path.name)
+        variants = self.iter_template_variants(path, rect, compare_scales=compare_scales)
+        primary = next(variants, None)
+        if primary is None:
+            return MatchResult(found=False, name=path.stem, score=0.0)
+        _, tmpl = primary
         search_img, ox, oy = self.crop_roi(screen_bgr, rect, roi_rel)
         best = self.match_image(
-            search_img, tmpl, threshold=threshold, offset_x=ox, offset_y=oy, name=name
+            search_img, tmpl, threshold=threshold, offset_x=ox, offset_y=oy, name=path.stem
         )
-        # Multi-scale fallback khi Fullscreen (do mất thanh tiêu đề/toolbar làm lệch nhẹ tỷ lệ 3-6%)
-        eff_w, eff_h, eff_src = self._resolve_template_ref(Path(template_path))
-        if self.auto_scale and (not best.found or best.score < 0.96):
-            if eff_w > 200 and eff_h > 200:
-                rw, rh = float(eff_w), float(eff_h)
-                if self.is_adb_mode and eff_src != "adb" and rw > 600 and rh > 400:
-                    rw -= 36.0
-                    rh -= 36.0
-                sx = rect.width / max(200.0, rw)
-                sy = rect.height / max(200.0, rh)
-                s_avg = (sx + sy) / 2.0
-                mults = (0.97, 1.03, 0.94, 1.06, 0.85, 1.15, 0.80, 1.25)
-            else:
-                # Khi chưa có cỡ gốc (dragon_reference_window_size = [0, 0]) -> tự thử dải tỷ lệ 0.75..1.30!
-                s_avg = 1.0
-                mults = (0.80, 1.25, 0.90, 1.10, 0.75, 1.30)
-            base_img = self._load_template(template_path, target_rect=None)
-            if base_img is not None:
-                bh, bw = base_img.shape[:2]
-                ckey = (str(Path(template_path).resolve()), rect.width, rect.height)
-                # Tỷ lệ đã lưu chỉ dùng để ƯU TIÊN THỨ TỰ thử trước; chỉ dừng sớm nếu khớp >= 0.95!
-                scale_list = [s_avg * mult for mult in mults]
-                # Luôn giữ kích thước ảnh gốc (1.0) làm phương án dự phòng!
-                if all(abs(sc - 1.0) > 0.02 for sc in scale_list):
-                    scale_list.append(1.0)
-                cached_m = self._confirmed_scales.get(ckey)
-                if cached_m is not None:
-                    scale_list = [cached_m] + [sc for sc in scale_list if abs(sc - cached_m) > 0.01]
-                best_scale_used = None
-                for cur_sc in scale_list:
-                    nw = max(6, int(round(bw * cur_sc)))
-                    nh = max(6, int(round(bh * cur_sc)))
-                    interp = cv2.INTER_AREA if cur_sc < 1.0 else cv2.INTER_CUBIC
-                    cand = cv2.resize(base_img, (nw, nh), interpolation=interp)
-                    m = self.match_image(
-                        search_img, cand, threshold=threshold, offset_x=ox, offset_y=oy, name=name
-                    )
-                    if m.score > best.score:
-                        best = m
-                        best_scale_used = cur_sc
-                if best.found and best_scale_used is not None:
-                    self._confirmed_scales[ckey] = best_scale_used
+        scale_check_score = 1.0 if compare_scales else 0.96
+        if best.found and best.score >= scale_check_score:
+            return best
+
+        best_scale = None
+        for candidate_scale, candidate in variants:
+            result = self.match_image(
+                search_img, candidate, threshold=threshold, offset_x=ox, offset_y=oy, name=path.stem
+            )
+            if result.score > best.score:
+                best = result
+                best_scale = candidate_scale
+            if compare_scales and best.found and best.score >= 1.0:
+                break
+        if best.found and best_scale is not None:
+            if len(self._confirmed_scales) >= 512:
+                self._confirmed_scales.pop(next(iter(self._confirmed_scales)))
+            self._confirmed_scales[(str(path.resolve()), rect.width, rect.height)] = best_scale
         return best
 
     def rank_across_folders(
@@ -499,13 +615,16 @@ class VisionEngine:
         poll_interval: float = 0.12,
         roi_rel: Optional[List[float]] = None,
         stop_check=None,
+        *,
+        compare_scales: bool = False,
     ) -> MatchResult:
         deadline = time.monotonic() + timeout
         last = MatchResult(found=False, name=Path(template_path).stem)
+        scale_options = {"compare_scales": True} if compare_scales else {}
         while time.monotonic() < deadline:
             if stop_check and stop_check():
                 return MatchResult(found=False, name=last.name)
-            res = self.find_template(template_path, threshold=threshold, roi_rel=roi_rel)
+            res = self.find_template(template_path, threshold=threshold, roi_rel=roi_rel, **scale_options)
             if res.found:
                 return res
             last = res

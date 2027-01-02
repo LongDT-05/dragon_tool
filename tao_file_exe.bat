@@ -36,6 +36,8 @@ echo [LUU Y] PyArmor gap loi moi truong, dang dong goi truc tiep bang PyInstalle
 if errorlevel 1 goto :ERR
 
 :COPY_ASSETS
+".venv\Scripts\python.exe" -m PyInstaller --noconfirm --onefile --windowed --name UpdateAgent --distpath dist/DaoRong_tool/_internal update_agent.py
+if errorlevel 1 goto :ERR
 echo [4/4] Dang chep config, templates, icon va don file thua...
 copy /Y "config.json" "dist\DaoRong_tool\config.json" >nul
 copy /Y "dragons_db.json" "dist\DaoRong_tool\dragons_db.json" >nul

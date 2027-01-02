@@ -8,7 +8,13 @@ main.py - DaoRong_tool v10.3 (Giao diện Studio 2026 — Gọn, Không Bóp Ch�
 
 from __future__ import annotations
 
+from collections import deque
 import json
+import math
+import time
+from session_health import inspect_display
+from dragon_bag import scan_bag
+import tempfile
 import os
 import re
 import sys
@@ -63,17 +69,17 @@ ctk.set_default_color_theme("blue")
 
 # Bảng màu Studio 2026 (Obsidian Dark — tương phản cao, tiết chế màu sắc, chuyên nghiệp)
 C = {
-    "bg": "#090B10",
+    "bg": "#080E18",
     "topbar": "#0E121B",
-    "card": "#121723",
+    "card": "#101C2D",
     "card2": "#1A2233",
     "console": "#0A0D14",
     "border": "#232D42",
     "text": "#F1F5F9",
     "sub": "#94A3B8",
-    "muted": "#64748B",
-    "accent": "#38BDF8",
-    "primary": "#2563EB",
+    "muted": "#8CA0B9",
+    "accent": "#52E2CF",
+    "primary": "#1465C8",
     "primary_hv": "#1D4ED8",
     "green": "#10B981",
     "green_hv": "#059669",
@@ -119,6 +125,157 @@ def ensure_directories() -> None:
         (TEMPLATES_DIR / sub).mkdir(parents=True, exist_ok=True)
 
 
+DUST_RARITIES = ("Phổ biến", "Nguyên Liệu", "Hiếm", "Cực hiếm", "Event")
+PARENT_STAR_KEYS = ("selected_parent_1_stars", "selected_parent_2_stars")
+PROFILES_DIR = BASE_DIR / "profiles"
+
+def available_ram_gib() -> Optional[float]:
+    """Read physical RAM available to Windows without polling WMI."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [
+            ("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+            ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+            ("remaining", ctypes.c_uint64 * 5),
+        ]
+
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status.available / (1024 ** 3)
+    return None
+
+
+def _nonnegative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("Cần số nguyên không âm")
+    number = int(value)
+    if number < 0:
+        raise ValueError("Cần số nguyên không âm")
+    return number
+
+
+def _optional_parent_stars(value: Any) -> Optional[int]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    stars = _nonnegative_int(value)
+    if not 1 <= stars <= 99:
+        raise ValueError("Số sao phải trong khoảng 1–99.")
+    return stars
+
+
+def _config_object(path: Path) -> Dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("Tệp cấu hình phải chứa một đối tượng JSON.")
+    return data
+
+
+def _finite_config_number(value: Any) -> bool:
+    return (type(value) is int and abs(value) <= 2**53) or (type(value) is float and math.isfinite(value))
+
+
+def _normalize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = dict(cfg)
+    for dict_k in ("drag", "drag_settings", "timing", "timings", "auto_stop", "confidence", "pins", "dragon_text_rules"):
+        if dict_k in cfg and not isinstance(cfg.get(dict_k), dict):
+            cfg[dict_k] = {}
+    rules = cfg.get("dragon_text_rules", {})
+    cfg["dragon_text_rules"] = {
+        key: [rule for rule in rules[key] if isinstance(rule, str) and rule.strip()]
+        if isinstance(rules.get(key), list) else []
+        for key in ("bless", "keep", "sell")
+    }
+    for key, options in (
+        ("accuracy_mode", ("Chuẩn", "Thoáng", "Chặt")),
+        ("bot_mode", ("breed_and_dust", "breed_only")),
+        ("control_mode", ("windows", "adb")),
+        ("speed_preset", ("fast", "balanced", "safe")),
+        ("unknown_dragon_action", ("keep", "pause", "sell")),
+    ):
+        if cfg.get(key) not in options:
+            cfg[key] = options[0]
+    rarities = cfg.get("dust_rarities", ["Nguyên Liệu"])
+    cfg["dust_rarities"] = [rarity for rarity in DUST_RARITIES if rarity in rarities] if isinstance(rarities, list) else []
+    for key, default in (
+        ("window_title_keyword", "AUTO"), ("selected_parent_1", ""), ("selected_parent_2", ""),
+        ("adb_path", ""), ("update_manifest_url", ""), ("active_profile", "Mặc định"),
+        ("telegram_token", ""), ("telegram_chat_id", ""), ("discord_webhook", ""),
+    ):
+        value = cfg.get(key, default)
+        cfg[key] = value if isinstance(value, str) else default
+    for key, default in (("island_hops", 2), ("dust_max_star", 0), ("watchdog_seconds", 180), ("max_log_lines", 500)):
+        try:
+            cfg[key] = _nonnegative_int(cfg.get(key, default))
+        except ValueError:
+            cfg[key] = default
+            if key == "dust_max_star":
+                cfg["dust_rarities"] = []
+    for key in PARENT_STAR_KEYS:
+        try:
+            cfg[key] = _optional_parent_stars(cfg.get(key))
+        except ValueError:
+            # Giữ lại giá trị sai để báo lỗi khi bắt đầu, tránh âm thầm bỏ điều kiện sao.
+            pass
+    auto_stop = dict(cfg.get("auto_stop", {}))
+    for key in ("max_minutes", "max_breeds", "stop_on_rare_count"):
+        try:
+            auto_stop[key] = _nonnegative_int(auto_stop.get(key, 0))
+        except ValueError:
+            auto_stop[key] = 0
+    for key in ("enabled", "stop_on_epic_or_event"):
+        if not isinstance(auto_stop.get(key), bool):
+            auto_stop[key] = False
+    cfg["auto_stop"] = auto_stop
+    if "ui_reference_window_size" not in cfg and "reference_window_size" in cfg:
+        cfg["ui_reference_window_size"] = cfg["reference_window_size"]
+    for key, default in (("ui_reference_window_size", [1330, 761]), ("dragon_reference_window_size", [0, 0])):
+        try:
+            size = cfg.get(key, default)
+            if not isinstance(size, (list, tuple)):
+                raise ValueError("Kích thước phải có chiều rộng và chiều cao")
+            width, height = size
+            cfg[key] = [_nonnegative_int(width), _nonnegative_int(height)]
+        except (ValueError, TypeError):
+            cfg[key] = default
+
+    for key, default in (
+        ("dust_only_session_bred", True), ("human_like_input", True), ("human_break_enabled", True),
+        ("save_rare_snapshots", True), ("sound_alert", True), ("auto_check_update", True),
+        ("watchdog_relaunch", True), ("use_color_check", True), ("auto_scale_templates", True),
+        ("enable_text_ocr", True), ("verbose_log", False), ("collect_ai_dataset", False),
+        ("enable_remote_notify", False),
+    ):
+        if not isinstance(cfg.get(key), bool):
+            cfg[key] = default
+
+    for key in ("timings", "timing", "confidence"):
+        if key in cfg:
+            cfg[key] = {
+                name: value for name, value in cfg[key].items()
+                if _finite_config_number(value) and value >= 0 and (key != "confidence" or 0 < value <= 1)
+            }
+    for key in ("drag_settings", "drag", "pins"):
+        if key not in cfg:
+            continue
+        settings = {}
+        for name, value in cfg[key].items():
+            if name.endswith(("_roi", "_drag_start", "_drag_end", "_rel")):
+                length = 4 if name.endswith("_roi") else 2
+                if not isinstance(value, list) or len(value) != length or not all(_finite_config_number(v) for v in value):
+                    continue
+                if length == 4 and not (0 <= value[0] < value[2] <= 1 and 0 <= value[1] < value[3] <= 1):
+                    continue
+            elif not _finite_config_number(value) or value < 0:
+                continue
+            settings[name] = value
+        cfg[key] = settings
+    return cfg
+
+
 def load_config() -> Dict[str, Any]:
     cfg: Dict[str, Any] = {}
     if CONFIG_PATH.is_file():
@@ -128,6 +285,8 @@ def load_config() -> Dict[str, Any]:
                 if isinstance(loaded, dict):
                     cfg = loaded
         except Exception:
+            if "--smoke-test" in sys.argv:
+                raise
             try:
                 CONFIG_PATH.replace(CONFIG_PATH.with_suffix(".json.corrupt.bak"))
             except Exception:
@@ -180,9 +339,27 @@ def load_config() -> Dict[str, Any]:
     return cfg
 
 
-def save_config(cfg: Dict[str, Any]) -> None:
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
+    if "--smoke-test" in sys.argv:
+        return
+    path = CONFIG_PATH if path is None else path
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.",
+            suffix=".tmp", delete=False,
+        ) as f:
+            temp_path = Path(f.name)
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class DaoRongStudioV10(ctk.CTk):
@@ -192,7 +369,7 @@ class DaoRongStudioV10(ctk.CTk):
         ensure_directories()
 
         self.title(f"DaoRong_tool v{CURRENT_VERSION}")
-        self.geometry("940x630")
+        self.geometry("1080x740")
         self.minsize(880, 580)
         self.configure(fg_color=C["bg"])
 
@@ -204,6 +381,9 @@ class DaoRongStudioV10(ctk.CTk):
                 pass
 
         self.config_data = load_config()
+        if self.config_data.get("economy_mode"):
+            # Set once before launching workers, never during a parallel OpenCV call.
+            cv2.setNumThreads(1)
         self.catalog = load_dragon_catalog(BASE_DIR)
         self.bot: Optional[DaoRongBot] = None
         self.multi_bots: Dict[str, DaoRongBot] = {}
@@ -223,8 +403,10 @@ class DaoRongStudioV10(ctk.CTk):
         self._hud_lbl_status: Optional[ctk.CTkLabel] = None
         self._hud_lbl_kpi: Optional[ctk.CTkLabel] = None
         self._pending_update_info = None
+        self._update_in_progress = False
         self._last_notified_update_ver = ""
         self._log_line_count = 0
+        self._log_pending = deque(maxlen=1000)
 
         self._pages: Dict[str, ctk.CTkFrame] = {}
         self._nav_btns: Dict[str, ctk.CTkButton] = {}
@@ -232,11 +414,18 @@ class DaoRongStudioV10(ctk.CTk):
         self._stat_lbls: Dict[str, ctk.CTkLabel] = {}
         self._active_rule_tab = "bless"
 
+        self._probe_busy = False
         self._build_layout()
+        self._refresh_session_panel()
+        self.after(150, self._flush_log)
         self._refresh_all_lists()
         self._show_page("dashboard")
-        self._register_hotkeys()
-        self._poll_emulator_status()
+        if "--smoke-test" not in sys.argv:
+            error_log = BASE_DIR / "update-error.log"
+            if error_log.is_file():
+                self.append_log("[CẢNH BÁO] Lần cập nhật trước gặp lỗi. Xem update-error.log trong thư mục ứng dụng.")
+            self._register_hotkeys()
+            self._poll_emulator_status()
         if self.config_data.get("auto_check_update", True):
             self.after(3000, self._periodic_update_check)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -266,7 +455,7 @@ class DaoRongStudioV10(ctk.CTk):
         brand_box = ctk.CTkFrame(topbar, fg_color="transparent")
         brand_box.pack(side="left", padx=(16, 12))
         ctk.CTkLabel(
-            brand_box, text="ĐẢO RỒNG", font=ctk.CTkFont("Segoe UI", 16, "bold"), text_color=C["accent"]
+            brand_box, text="DaoRong_tool", font=ctk.CTkFont("Segoe UI", 16, "bold"), text_color=C["accent"]
         ).pack(side="left")
         ctk.CTkLabel(
             brand_box, text=f"v{CURRENT_VERSION}", font=ctk.CTkFont("Consolas", 11, "bold"),
@@ -277,12 +466,12 @@ class DaoRongStudioV10(ctk.CTk):
         nav_pill = ctk.CTkFrame(topbar, corner_radius=10, fg_color=C["bg"], border_width=1, border_color=C["border"])
         nav_pill.pack(side="left", padx=8, pady=9)
         for key, label in [
-            ("dashboard", "🎮 Điều Khiển"),
-            ("dragons", "🧠 Luật Rồng"),
-            ("settings", "⚙️ Cài Đặt"),
+            ("dashboard", "Điều khiển"),
+            ("dragons", "Luật rồng"),
+            ("settings", "Cài đặt"),
         ]:
             b = ctk.CTkButton(
-                nav_pill, text=label, width=106, height=30, corner_radius=8,
+                nav_pill, text=label, width=88, height=30, corner_radius=8,
                 fg_color="transparent", hover_color=C["card2"], text_color=C["sub"],
                 font=ctk.CTkFont("Segoe UI", 12, "bold"),
                 command=lambda k=key: self._show_page(k),
@@ -314,11 +503,8 @@ class DaoRongStudioV10(ctk.CTk):
             font=ctk.CTkFont("Segoe UI", 11, "bold"), command=self._run_preflight_ui,
         ).pack(side="right", padx=(6, 0))
 
-        self.lbl_ld_status = ctk.CTkLabel(
-            right_tools, text="● Đang tìm giả lập...", font=ctk.CTkFont("Segoe UI", 11, "bold"),
-            text_color=C["amber"],
-        )
-        self.lbl_ld_status.pack(side="right", padx=(0, 8))
+
+
 
         # 2. THANH THÔNG BÁO CẬP NHẬT (ẨN MẶC ĐỊNH)
         self.update_banner = ctk.CTkFrame(self, corner_radius=0, fg_color="#451A03")
@@ -363,7 +549,7 @@ class DaoRongStudioV10(ctk.CTk):
     # TRANG 1: BẢNG ĐIỀU KHIỂN (VỪA KHÍT 1 MÀN HÌNH, KHÔNG BÓP CHỮ)
     # ------------------------------------------------------------------
     def _build_page_dashboard(self) -> None:
-        page = ctk.CTkFrame(self.content, fg_color="transparent")
+        page = ctk.CTkScrollableFrame(self.content, fg_color="transparent", scrollbar_button_color=C["border"])
         self._pages["dashboard"] = page
 
         # --- HÀNG 1: HERO ACTION BAR + KPI STRIP ---
@@ -423,6 +609,25 @@ class DaoRongStudioV10(ctk.CTk):
             lbl.pack(side="left")
             self._stat_lbls[k] = lbl
 
+        health = ctk.CTkFrame(page, corner_radius=12, fg_color=C["card"], border_width=1, border_color=C["border"])
+        health.pack(fill="x", pady=(0, 10))
+        self.lbl_ld_status = ctk.CTkLabel(health, text="● Chờ thiết bị", text_color=C["accent"],
+                                         font=ctk.CTkFont("Segoe UI", 12, "bold"))
+        self.lbl_ld_status.grid(row=0, column=0, sticky="w", padx=14, pady=(6, 0))
+        health.columnconfigure(1, weight=1)
+        self.session_readout = ctk.CTkLabel(health, text="", text_color=C["text"],
+                                            font=ctk.CTkFont("Consolas", 12))
+        self.session_readout.grid(row=0, column=1, sticky="w", padx=8, pady=(6, 0))
+        self.probe_readout = ctk.CTkLabel(health, text="Chừa 2 ô · Mở Túi chứa rồng trên đảo trứng trước khi bắt đầu",
+                                         text_color=C["sub"], font=ctk.CTkFont("Segoe UI", 12))
+        self.probe_readout.grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 6))
+        self.probe_button = ctk.CTkButton(health, text="Đọc màn hình ADB", width=144, height=34,
+                                          fg_color=C["card2"], text_color=C["accent"], hover_color=C["border"],
+                                          command=self._probe_adb)
+        self.probe_button.grid(row=0, column=2, rowspan=2, padx=12)
+        self.bag_button = ctk.CTkButton(health, text="Quét túi rồng", width=116, height=34,
+                                         command=lambda: self._probe_adb(bag=True))
+        self.bag_button.grid(row=0, column=3, rowspan=2, padx=(0, 12))
         # --- HÀNG 2: CHIA 2 CỘT CÂN ĐỐI (TRÁI 62% CẤU HÌNH CHẠY | PHẢI 38% RỒNG QUÝ) ---
         mid = ctk.CTkFrame(page, fg_color="transparent")
         mid.pack(fill="x", pady=(0, 10))
@@ -465,7 +670,9 @@ class DaoRongStudioV10(ctk.CTk):
         self.adb_panel = ctk.CTkFrame(cfg_card, corner_radius=8, fg_color=C["console"], border_width=1, border_color=C["border"])
         adb_hdr = ctk.CTkFrame(self.adb_panel, fg_color="transparent")
         adb_hdr.pack(fill="x", padx=10, pady=(6, 3))
-        ctk.CTkLabel(adb_hdr, text="Thiết bị ADB (chạy song song không chiếm chuột):", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["green"]).pack(side="left")
+        ctk.CTkLabel(adb_hdr, text="Thiết bị ADB", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["green"]).pack(side="left")
+        self.lbl_memory = ctk.CTkLabel(adb_hdr, text="", font=ctk.CTkFont("Segoe UI", 11))
+        self.lbl_memory.pack(side="left", padx=12)
         ctk.CTkButton(adb_hdr, text="Quét ADB", width=76, height=24, corner_radius=6, fg_color=C["primary"], font=ctk.CTkFont("Segoe UI", 10, "bold"), command=self._scan_adb_devices).pack(side="right")
         self.adb_list_frame = ctk.CTkFrame(self.adb_panel, fg_color="transparent")
         self.adb_list_frame.pack(fill="x", padx=10, pady=(0, 6))
@@ -505,6 +712,20 @@ class DaoRongStudioV10(ctk.CTk):
             command=self._reset_parent_selection,
         ).pack(side="left")
 
+        guard = ctk.CTkFrame(cfg_card, corner_radius=9, fg_color=C["console"])
+        guard.pack(fill="x", padx=12, pady=4)
+        self.parent_stars = []
+        for i, key in enumerate(PARENT_STAR_KEYS):
+            var = tk.StringVar(value=str(self.config_data.get(key) or ""))
+            self.parent_stars.append(var)
+            parent = (self.var_p1, self.var_p2)[i]
+            parent.trace_add("write", lambda *_, v=var: v.set(""))
+            ctk.CTkLabel(guard, text=("Bố ★", "Mẹ ★")[i], text_color=C["accent"]).pack(side="left", padx=8)
+            ctk.CTkEntry(guard, textvariable=var, width=46, height=26, border_width=1).pack(side="left", pady=6)
+        self.scope_label = ctk.CTkLabel(guard, text="", font=ctk.CTkFont("Segoe UI", 12, "bold"))
+        self.scope_label.pack(side="right", padx=12)
+        self._refresh_scope()
+
         # Dòng 3: Tốc độ + Rồng chưa có luật
         r3 = ctk.CTkFrame(cfg_card, fg_color="transparent")
         r3.pack(fill="x", padx=12, pady=(4, 10))
@@ -518,7 +739,18 @@ class DaoRongStudioV10(ctk.CTk):
         self._unk_map_from_vn = {v: k for k, v in self._unk_map_to_vn.items()}
         self.var_unknown_vn = tk.StringVar(value=self._unk_map_to_vn.get(self.config_data.get("unknown_dragon_action", "keep"), "Cất"))
         ctk.CTkLabel(r3, text="Rồng lạ:", font=ctk.CTkFont("Segoe UI", 11, "bold"), text_color=C["sub"]).pack(side="left", padx=(0, 6))
-        ctk.CTkSegmentedButton(r3, values=["Cất", "Dừng", "Bán"], variable=self.var_unknown_vn, height=26, corner_radius=7, font=ctk.CTkFont("Segoe UI", 11)).pack(side="left")
+        self.unknown_buttons = ctk.CTkSegmentedButton(r3, values=["Cất", "Dừng", "Bán"], variable=self.var_unknown_vn, height=26, corner_radius=7, font=ctk.CTkFont("Segoe UI", 11))
+        self.unknown_buttons.pack(side="left")
+        self.keep_all = tk.BooleanVar(value=bool(self.config_data.get("keep_all_results", False)))
+        ctk.CTkSwitch(r3, text="Cất tất cả", variable=self.keep_all, command=self._on_keep_all,
+                      font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(side="left", padx=16)
+        if self.keep_all.get():
+            self.unknown_buttons.configure(state="disabled")
+        self.guard_bag = tk.BooleanVar(value=self.config_data.get("guard_bag", True))
+        self.guard_switch = ctk.CTkCheckBox(r3, text="Chừa 2 ô (ADB)", variable=self.guard_bag,
+                                            checkbox_width=18, checkbox_height=18,
+                                            state="normal" if self.keep_all.get() else "disabled")
+        self.guard_switch.pack(side="left")
 
         # Cột phải: Rồng Quý Vừa Nổ (+ 2 nút cài mục tiêu nhanh cho người mới)
         rare_card = ctk.CTkFrame(mid, corner_radius=12, fg_color=C["card"], border_width=1, border_color=C["border"])
@@ -561,7 +793,7 @@ class DaoRongStudioV10(ctk.CTk):
         self.txt_log.tag_config("ok", foreground="#34D399")
         self.txt_log.tag_config("warn", foreground="#FBBF24")
         self.txt_log.tag_config("err", foreground="#FB7185")
-        self.txt_log.tag_config("info", foreground="#38BDF8")
+        self.txt_log.tag_config("info", foreground="#52E2CF")
         sb = ctk.CTkScrollbar(log_wrap, command=self.txt_log.yview)
         self.txt_log.configure(yscrollcommand=sb.set)
         self.txt_log.pack(side="left", fill="both", expand=True)
@@ -791,6 +1023,7 @@ class DaoRongStudioV10(ctk.CTk):
         self.var_hops = tk.StringVar(value=str(self.config_data.get("island_hops", 2)))
         self.var_accuracy = tk.StringVar(value=self.config_data.get("accuracy_mode", "Chuẩn"))
         self.var_dust_max_star = tk.StringVar(value=str(self.config_data.get("dust_max_star", 0)))
+        self.var_economy = tk.BooleanVar(value=bool(self.config_data.get("economy_mode", False)))
         self.var_watchdog_sec = tk.StringVar(value=str(self.config_data.get("watchdog_seconds", 180)))
         self.var_adb_path = tk.StringVar(value=self.config_data.get("adb_path", ""))
 
@@ -910,6 +1143,14 @@ class DaoRongStudioV10(ctk.CTk):
         asw.pack(fill="x", padx=12, pady=(2, 6))
         ctk.CTkSwitch(asw, text="Watchdog 24/7: Tự mở lại game qua ADB nếu bị văng ra màn hình chính", variable=self.var_watchdog_relaunch, font=ctk.CTkFont("Segoe UI", 11)).pack(anchor="w", pady=2)
 
+        ctk.CTkSwitch(asw, text="Tiết kiệm CPU • Giới hạn vùng tìm nút trên ADB 16:9 và giãn nhịp quét",
+                      variable=self.var_economy, font=ctk.CTkFont("Segoe UI", 11)).pack(anchor="w", pady=2)
+        watchdog_row = ctk.CTkFrame(asw, fg_color="transparent")
+        watchdog_row.pack(fill="x", pady=3)
+        ctk.CTkLabel(watchdog_row, text="Cảnh báo khi hình đứng yên", text_color=C["sub"]).pack(side="left")
+        ctk.CTkEntry(watchdog_row, width=62, textvariable=self.var_watchdog_sec).pack(side="left", padx=8)
+        ctk.CTkLabel(watchdog_row, text="giây  •  0 để tắt", text_color=C["sub"]).pack(side="left")
+
         amr = ctk.CTkFrame(adv, fg_color="transparent")
         amr.pack(fill="x", padx=12, pady=(4, 10))
         ai_lbl = "● AI Thị Giác Thông Minh: Đang hoạt động" if self.shared_yolo.ready else "● AI Thị Giác: Chế độ chuẩn"
@@ -973,9 +1214,22 @@ class DaoRongStudioV10(ctk.CTk):
     # ------------------------------------------------------------------
     # LOGIC XỬ LÝ CHẾ ĐỘ, ADB ĐA TÀI KHOẢN, LUẬT RỒNG & AI
     # ------------------------------------------------------------------
+    def _on_keep_all(self):
+        if self._active_bots():
+            self.keep_all.set(bool(self.config_data.get("keep_all_results", False)))
+            self.append_log("Hãy dừng phiên trước khi đổi chế độ Cất tất cả.")
+            return
+        self.config_data["keep_all_results"] = self.keep_all.get()
+        self.guard_switch.configure(state="normal" if self.keep_all.get() else "disabled")
+        self.unknown_buttons.configure(state="disabled" if self.keep_all.get() else "normal")
+        self._on_mode_changed()
+
     def _on_mode_changed(self) -> None:
+        if self.keep_all.get():
+            self.var_bot_mode_vn.set("Chỉ Auto Lai")
         m = self._mode_from_vn.get(self.var_bot_mode_vn.get(), "breed_and_dust")
         self.config_data["bot_mode"] = m
+        self._refresh_scope()
         save_config(self.config_data)
 
     def _on_ctrl_mode_changed(self) -> None:
@@ -989,13 +1243,35 @@ class DaoRongStudioV10(ctk.CTk):
             self.adb_panel.pack_forget()
 
     def _scan_adb_devices(self) -> None:
+        if "--smoke-test" in sys.argv:
+            return
+        if getattr(self, "_scanning_adb", False):
+            return
+        self._scanning_adb = True
+        self.adb_ctrl.custom_adb_path = self.config_data.get("adb_path", "")
+        self.append_log("Đang quét thiết bị ADB…")
+
+        def scan():
+            try:
+                devices = self.adb_ctrl.list_devices(auto_connect_ports=True)
+            except Exception as exc:
+                self.after(0, self._show_adb_devices, None, str(exc))
+            else:
+                self.after(0, self._show_adb_devices, devices)
+
+        threading.Thread(target=scan, daemon=True).start()
+
+    def _show_adb_devices(self, devices, error="") -> None:
+        self._scanning_adb = False
+        if error:
+            self.append_log(f"[LỖI] Không quét được ADB: {error}")
+            return
+        previous = {s: v.get() for s, v in self.adb_device_vars.items()}
         for w in self.adb_list_frame.winfo_children():
             w.destroy()
         self.adb_device_vars.clear()
         self.adb_device_status_lbls.clear()
         self.adb_device_btns.clear()
-        self.adb_ctrl.custom_adb_path = self.config_data.get("adb_path", "")
-        devices = self.adb_ctrl.list_devices(auto_connect_ports=True)
         if not devices:
             ctk.CTkLabel(
                 self.adb_list_frame,
@@ -1006,7 +1282,7 @@ class DaoRongStudioV10(ctk.CTk):
         for dev in devices:
             row = ctk.CTkFrame(self.adb_list_frame, fg_color=C["card"], corner_radius=6)
             row.pack(fill="x", pady=2)
-            var = tk.BooleanVar(value=True)
+            var = tk.BooleanVar(value=previous.get(dev.serial, not previous and dev == devices[0]))
             self.adb_device_vars[dev.serial] = var
             ctk.CTkCheckBox(row, text=dev.label, variable=var, font=ctk.CTkFont("Segoe UI", 11, "bold")).pack(side="left", padx=8, pady=3)
             btn_ind = ctk.CTkButton(row, text="▶", width=30, height=22, corner_radius=5, fg_color=C["green"], text_color="#052E16", font=ctk.CTkFont("Segoe UI", 10, "bold"), command=lambda s=dev.serial: self._toggle_single_adb_bot(s))
@@ -1090,6 +1366,9 @@ class DaoRongStudioV10(ctk.CTk):
         self._refresh_all_lists()
 
     def _quick_goal_setup(self, goal: str) -> None:
+        if self.keep_all.get():
+            self.append_log("Hãy tắt Cất tất cả trước khi đổi mục tiêu.")
+            return
         if goal == "dust":
             self.var_bot_mode_vn.set("Lai + Hóa Bụi")
             self._bulk_add_rarity("Phổ biến", "sell")
@@ -1311,6 +1590,20 @@ class DaoRongStudioV10(ctk.CTk):
     def _calibrate_dust_list(self) -> None:
         select_box_overlay(self, "Khoanh vùng 2 cột Túi Chứa Rồng Hóa Bụi", lambda a, b, c, d: self._save_rel_box("dust_list_roi", a, b, c, d))
 
+    def _refresh_scope(self):
+        cfg = self.config_data
+        mode = cfg.get("bot_mode", "breed_and_dust")
+        stock = mode == "dust_only" or not cfg.get("dust_only_session_bred", True)
+        if cfg.get("keep_all_results"):
+            text, color = "●  Chỉ cất · Tắt bán, chúc phúc và hóa bụi", "green"
+        elif mode == "breed_only":
+            text, color = "●  Tắt hóa bụi", "green"
+        elif stock:
+            text, color = "●  Có thể hóa bụi rồng cũ", "amber"
+        else:
+            text, color = "●  Lọc theo phiên lai", "accent"
+        self.scope_label.configure(text=text, text_color=C[color])
+
     def _reset_parent_selection(self) -> None:
         self.config_data["selected_parent_1"] = ""
         self.config_data["selected_parent_2"] = ""
@@ -1433,13 +1726,59 @@ class DaoRongStudioV10(ctk.CTk):
         if isinstance(ov, dict):
             for k in ("bot_mode", "selected_parent_1", "selected_parent_2"):
                 if ov.get(k):
+                    if k.startswith("selected_parent_") and cfg.get(k) != ov[k]:
+                        cfg[k + "_stars"] = None
                     cfg[k] = ov[k]
         return cfg
 
+    def _list_profiles(self) -> List[str]:
+        names = ["Mặc định"]
+        if PROFILES_DIR.is_dir():
+            for p in sorted(PROFILES_DIR.glob("*.json")):
+                if p.stem not in names:
+                    names.append(p.stem)
+        return names
+
+    def _load_profile_dict(self, prof_name: str) -> Dict[str, Any]:
+        cfg = dict(self.config_data)
+        if prof_name and prof_name != "Mặc định":
+            if "/" in prof_name or "\\" in prof_name or prof_name not in self._list_profiles():
+                raise ValueError(f"Không tìm thấy profile '{prof_name}'.")
+            p = PROFILES_DIR / f"{prof_name}.json"
+            profile = _config_object(p)
+            for old, current in (("drag", "drag_settings"), ("timing", "timings")):
+                if isinstance(profile.get(old), dict) and current not in profile:
+                    profile[current] = profile[old]
+            for key, value in profile.items():
+                if key in ("drag_settings", "timings", "confidence", "auto_stop", "pins", "dragon_text_rules") and isinstance(value, dict):
+                    cfg[key] = {**cfg.get(key, {}), **value}
+                else:
+                    cfg[key] = value
+            # Profile cũ chưa có điều kiện sao không kế thừa sao từ cặp đã chọn khác.
+            for key in PARENT_STAR_KEYS:
+                cfg[key] = profile.get(key)
+        return _normalize_config(cfg)
+
+    def _validate_run_config(self, cfg: Dict[str, Any], label: str) -> bool:
+        for slot, key in enumerate(PARENT_STAR_KEYS, 1):
+            try:
+                _optional_parent_stars(cfg.get(key))
+            except ValueError:
+                messagebox.showwarning("Số sao bố mẹ", f"{label}: số sao rồng {slot} phải là số nguyên từ 1–99 hoặc để trống.", parent=self)
+                return False
+        return True
+
     def _check_config_conflicts_before_start(self, cfg: Dict[str, Any]) -> bool:
+        if not self._validate_run_config(cfg, "Cấu hình"):
+            return False
         """Cảnh báo mâu thuẫn cấu hình trước khi chạy (vd: Hóa Bụi Cực hiếm không giới hạn sao khi có luật Chúc phúc)."""
         warns: List[str] = []
         mode = cfg.get("bot_mode", "breed_and_dust")
+        if mode != "breed_only" and not cfg.get("dust_rarities"):
+            messagebox.showwarning("Chưa chọn nhóm hóa bụi", "Chọn nhóm rồng trong Cài đặt hoặc chuyển sang Chỉ Auto Lai.", parent=self)
+            return False
+        if mode == "dust_only" or (mode == "breed_and_dust" and not cfg.get("dust_only_session_bred", True)):
+            warns.append("Kho cũ cũng được quét. Nhóm có thể bị hóa bụi: " + ", ".join(cfg.get("dust_rarities", [])))
         if mode == "breed_and_dust":
             d_rars = set(cfg.get("dust_rarities", ["Nguyên Liệu"]))
             only_sess = bool(cfg.get("dust_only_session_bred", True))
@@ -1594,11 +1933,9 @@ class DaoRongStudioV10(ctk.CTk):
         opts = parent_files if parent_files else ["(Chưa có mẫu)"]
         self.combo_p1.configure(values=opts)
         self.combo_p2.configure(values=opts)
-        if self.var_p1.get() not in parent_files:
-            self.var_p1.set(parent_files[0] if parent_files else "(Chưa có mẫu)")
-        if self.var_p2.get() not in parent_files or (len(parent_files) > 1 and self.var_p2.get() == self.var_p1.get()):
-            other = [f for f in parent_files if f != self.var_p1.get()]
-            self.var_p2.set(other[0] if other else (parent_files[0] if parent_files else "(Chưa có mẫu)"))
+        for var in (self.var_p1, self.var_p2):
+            if var.get() not in parent_files:
+                var.set("(Chưa có mẫu)")
         self._refresh_parent_thumbs()
 
     def _save_all_settings(self, silent: bool = False) -> bool:
@@ -1615,11 +1952,18 @@ class DaoRongStudioV10(ctk.CTk):
             return False
 
         self.config_data["window_title_keyword"] = self.var_win_title.get().strip() or "AUTO"
+        try:
+            stars = [_optional_parent_stars(v.get()) for v in self.parent_stars]
+        except ValueError:
+            messagebox.showwarning("Số sao bố mẹ", "Nhập số nguyên 1–99 hoặc để trống.", parent=self)
+            return False
+        self.config_data.update(zip(PARENT_STAR_KEYS, stars))
         self.config_data["selected_parent_1"] = "" if self.var_p1.get() == "(Chưa có mẫu)" else self.var_p1.get()
         self.config_data["selected_parent_2"] = "" if self.var_p2.get() == "(Chưa có mẫu)" else self.var_p2.get()
         self.config_data["bot_mode"] = self._mode_from_vn.get(self.var_bot_mode_vn.get(), "breed_and_dust")
         self.config_data["control_mode"] = self._ctrl_from_vn.get(self.var_ctrl_mode_vn.get(), "windows")
         self.config_data["unknown_dragon_action"] = self._unk_map_from_vn.get(self.var_unknown_vn.get(), "keep")
+        self.config_data["guard_bag"] = self.guard_bag.get()
         self.config_data["speed_preset"] = self._spd_from_vn.get(self.var_speed_vn.get(), "fast")
         self.config_data["island_hops"] = hops_val
         self.config_data["dust_max_star"] = dust_max_val
@@ -1629,9 +1973,10 @@ class DaoRongStudioV10(ctk.CTk):
             if raw_s.isdigit() and int(raw_s) > 0:
                 by_rar_out[r_lbl] = int(raw_s)
         self.config_data["dust_max_star_by_rarity"] = by_rar_out
-        self.config_data["dust_rarities"] = [k for k, v in self.var_dust_rars.items() if v.get()] or ["Nguyên Liệu"]
+        self.config_data["dust_rarities"] = [k for k, v in self.var_dust_rars.items() if v.get()]
         self.config_data["dust_only_session_bred"] = bool(self.var_dust_only_session.get())
         self.config_data["watchdog_seconds"] = wd_sec_val
+        self.config_data["economy_mode"] = self.var_economy.get()
         self.config_data["adb_path"] = self.var_adb_path.get().strip()
         self.adb_ctrl.custom_adb_path = self.config_data["adb_path"]
         self.config_data["use_color_check"] = True
@@ -1657,6 +2002,7 @@ class DaoRongStudioV10(ctk.CTk):
         self.config_data["accuracy_mode"] = acc
         self.config_data["confidence"] = dict(ACCURACY_PRESETS.get(acc, ACCURACY_PRESETS["Chuẩn"]))
         save_config(self.config_data)
+        self._refresh_scope()
         if not silent:
             self.append_log("Đã lưu toàn bộ cài đặt.")
         return True
@@ -1713,7 +2059,10 @@ class DaoRongStudioV10(ctk.CTk):
                 if btn:
                     btn.configure(text="▶", fg_color=C["green"], text_color="#052E16")
             return
-        self._save_all_settings(silent=True)
+        if not self._save_all_settings(silent=False):
+            return
+        if self._probe_busy or not self._confirm_memory(len(self._active_bots()) + 1):
+            return
         acc_cfg = self._get_device_effective_config(serial)
         if not acc_cfg.get("selected_parent_1") or not acc_cfg.get("selected_parent_2"):
             messagebox.showwarning("Thiếu rồng bố mẹ", f"Thiết bị {serial} chưa chọn đủ 2 rồng bố mẹ!")
@@ -1735,13 +2084,28 @@ class DaoRongStudioV10(ctk.CTk):
         if btn:
             btn.configure(text="⏸", fg_color=C["amber"], text_color="#451A03")
 
+    def _confirm_memory(self, count: int) -> bool:
+        if count < 2:
+            return True
+        free = available_ram_gib()
+        if free is None or free >= 1.5:
+            return True
+        return messagebox.askyesno("RAM trống thấp",
+            f"Máy còn {free:.1f} GiB RAM trống. Nên thử một giả lập trước. Vẫn chạy {count} giả lập?",
+            parent=self, default="no")
+
     def _start_bot(self, restart_from_egg: bool = False) -> None:
+        if self._probe_busy:
+            self.append_log("Hãy đợi kiểm tra ADB hoàn tất.")
+            return
         if not self._save_all_settings(silent=False):
             return
         if self.config_data.get("control_mode", "windows") == "adb":
             sels = [s for s, v in self.adb_device_vars.items() if v.get()]
             if not sels:
                 messagebox.showwarning("Chưa chọn thiết bị ADB", "Hãy bấm 'Quét ADB' và tick ít nhất 1 giả lập!")
+                return
+            if not self._confirm_memory(len(sels)):
                 return
             acc_configs_run: List[Tuple[str, Dict[str, Any]]] = []
             for serial in sels:
@@ -1828,20 +2192,29 @@ class DaoRongStudioV10(ctk.CTk):
             tag = "warn"
         elif any(k in msg for k in ("Lai ra:", "Chúc phúc", "HOÀN THÀNH", "Xong", "✨", "⚡")):
             tag = "ok"
-        max_lines = int(self.config_data.get("max_log_lines", 250))
+        self._log_pending.append((line, tag))
 
-        def _ins() -> None:
+    def _flush_log(self) -> None:
+        # One Tk redraw per batch. No Tk calls from logging workers.
+        try:
+            if not self._log_pending:
+                return
+            limit = max(1, int(self.config_data.get("max_log_lines", 250)))
             self.txt_log.configure(state=tk.NORMAL)
-            self.txt_log.insert(tk.END, line, tag)
-            self._log_line_count += 1
-            if self._log_line_count > max_lines:
-                self.txt_log.delete("1.0", f"{self._log_line_count - max_lines + 1}.0")
-                self._log_line_count = max_lines
+            for _ in range(min(120, len(self._log_pending))):
+                line, tag = self._log_pending.popleft()
+                self.txt_log.insert(tk.END, line, tag)
+                self._log_line_count += line.count("\n")
+            if self._log_line_count > limit:
+                self.txt_log.delete("1.0", f"{self._log_line_count - limit + 1}.0")
+                self._log_line_count = limit
             self.txt_log.see(tk.END)
             self.txt_log.configure(state=tk.DISABLED)
-        self.after(0, _ins)
+        finally:
+            self.after(150 if self._log_pending else 400, self._flush_log)
 
     def _clear_log(self) -> None:
+        self._log_pending.clear()
         self.txt_log.configure(state=tk.NORMAL)
         self.txt_log.delete("1.0", tk.END)
         self.txt_log.configure(state=tk.DISABLED)
@@ -1888,6 +2261,10 @@ class DaoRongStudioV10(ctk.CTk):
             if st_lbl is not None and st_lbl.winfo_exists():
                 st_lbl.configure(text=f"Lai: {stats.breeds} | Bụi: {stats.dusted}")
             all_b = list(self.multi_bots.values())
+            if all_b and not any(b.is_running and b.stats.current_state != "Đã dừng" for b in all_b):
+                self.lbl_badge.configure(text="Đã dừng", fg_color=C["card2"], text_color=C["sub"])
+                self.lbl_state.configure(text="Chờ phiên mới")
+                self.btn_play_pause.configure(text="▶  BẮT ĐẦU (Ctrl+Enter)", fg_color=C["green"], text_color="#052E16")
             tot_b = sum(b.stats.breeds for b in all_b)
             tot_r = sum(b.stats.rare_hits + b.stats.epic_hits + b.stats.event_hits for b in all_b)
             self._stat_lbls["breeds"].configure(text=str(tot_b))
@@ -1900,9 +2277,72 @@ class DaoRongStudioV10(ctk.CTk):
             self._refresh_rare_drops([d for b in all_b for d in b.stats.recent_drops][:30])
         self.after(0, _upd)
 
+    def _refresh_session_panel(self):
+        active = self._active_bots()
+        running = [b for b in active if not b.is_paused]
+        uptime = max((int(time.monotonic() - b.stats.started_at) for b in active if b.stats.started_at), default=0)
+        retries = sum(b.stats.recoveries for b in active)
+        requests = sum(b.stats.requests for b in active)
+        limit = self.var_as_breeds.get() if self.var_as_enabled.get() else "0"
+        if active:
+            caps = [b.config.get("auto_stop", {}) for b in active]
+            limit = str(sum(int(c.get("max_breeds") or 0) for c in caps)) if all(
+                c.get("enabled") and c.get("max_breeds") for c in caps) else "0"
+        quota = f"{requests}/{limit}" if limit and limit != "0" else str(requests)
+        clock = f"{uptime//3600:02}:{uptime//60%60:02}:{uptime%60:02}"
+        self.session_readout.configure(text=f"{clock}   ·   Lệnh lai {quota}   ·   Phục hồi {retries}   ·   Chạy {len(running)}/{len(active)}")
+        if self.multi_bots and active:
+            if len(active) == 1 and getattr(active[0], "bag", None):
+                bot = active[0]
+                free = max(0, bot.bag.free - max(bot.stats.requests, bot.stats.kept))
+                self.probe_readout.configure(text=f"Túi {bot.bag.capacity} ô · Dự kiến trống {free} · Chừa 2 ô",
+                                             text_color=C["amber" if free <= 2 else "accent"])
+            if not running:
+                self.lbl_badge.configure(text="Tạm dừng", fg_color="#78350F", text_color="#FDE68A")
+                self.btn_play_pause.configure(text="▶  TIẾP TỤC (Ctrl+Enter)", fg_color=C["green"], text_color="#052E16")
+            if len(active) == 1:
+                self.lbl_state.configure(text=active[0].stats.current_state[:34])
+        self.after(1000 if active else 3000, self._refresh_session_panel)
+
+    def _probe_adb(self, bag=False):
+        if self._probe_busy:
+            return
+        serials = [s for s, v in self.adb_device_vars.items() if v.get()]
+        if self._active_bots() or len(serials) != 1 or self.var_ctrl_mode_vn.get() != "Chạy Ngầm ADB":
+            self.probe_readout.configure(text="Dừng bot và chọn đúng một thiết bị ADB để kiểm tra.", text_color=C["amber"])
+            return
+        self._probe_busy = True
+        self.bag_button.configure(state="disabled")
+        self.probe_button.configure(state="disabled", text="Đang quét…" if bag else "Đang đo…")
+        if bag:
+            self.probe_readout.configure(text="Đang lật trang túi rồng · Vui lòng không chạm vào game")
+        def finish(text, color):
+            self._probe_busy = False
+            self.bag_button.configure(state="normal")
+            self.probe_button.configure(state="normal", text="Đọc màn hình ADB")
+            self.probe_readout.configure(text=text, text_color=C[color])
+            self.append_log("[ĐỌC ADB] " + text)
+        def worker():
+            try:
+                if bag:
+                    report = scan_bag(self.adb_ctrl, serials[0])
+                    self.after(0, finish, report.summary(), "accent" if report.budget else "amber")
+                    return
+                result = inspect_display(self.adb_ctrl, serials[0], TEMPLATES_DIR / "ui")
+                text = f"{result.width}×{result.height}   ·   {result.latency_ms} ms/ảnh   ·   {result.screen}"
+                color = "amber" if result.latency_ms > 500 or result.screen.startswith("Chưa") else "accent"
+            except Exception as error:
+                text, color = str(error)[:84], "red"
+            self.after(0, finish, text, color)
+        threading.Thread(target=worker, daemon=True).start()
+
     def _poll_emulator_status(self) -> None:
         try:
             if self.config_data.get("control_mode", "windows") == "adb":
+                free = available_ram_gib()
+                if free is not None:
+                    self.lbl_memory.configure(text=f"RAM trống {free:.1f} GiB",
+                                              text_color=C["amber"] if free < 1.5 else C["sub"])
                 cnt = sum(1 for v in self.adb_device_vars.values() if v.get())
                 txt = f"● ADB: {cnt}" if cnt > 0 else "● ADB"
                 self.lbl_ld_status.configure(text=txt, text_color=C["green"] if cnt > 0 else C["amber"])
@@ -1919,6 +2359,7 @@ class DaoRongStudioV10(ctk.CTk):
                     self.lbl_ld_status.configure(text="● Chưa thấy giả lập", text_color=C["amber"])
         except Exception:
             pass
+        self._refresh_scope()
         self.after(8000, self._poll_emulator_status)
 
     def _register_hotkeys(self) -> None:
@@ -1937,12 +2378,16 @@ class DaoRongStudioV10(ctk.CTk):
     # ------------------------------------------------------------------
     def _periodic_update_check(self) -> None:
         self._check_update_async(silent=True)
-        # Tự động kiểm tra ngầm mỗi 3 phút (180s) để báo ngay khi đang treo máy mà có bản mới!
-        self.after(180_000, self._periodic_update_check)
+        self.after(3_600_000, self._periodic_update_check)
 
     def _check_update_async(self, silent: bool = False) -> None:
         url = self.config_data.get("update_manifest_url", "") or DEFAULT_MANIFEST_URL
-        threading.Thread(target=lambda: self.after(0, lambda: self._handle_update_result(check_for_update(url), silent)), daemon=True).start()
+
+        def worker() -> None:
+            info = check_for_update(url)
+            self.after(0, self._handle_update_result, info, silent)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _handle_update_result(self, info, silent: bool) -> None:
         if info.error:
@@ -1977,31 +2422,38 @@ class DaoRongStudioV10(ctk.CTk):
 
     def _apply_pending_update(self) -> None:
         info = self._pending_update_info
-        if not info:
+        if not info or self._update_in_progress:
             return
-        if not messagebox.askyesno("Cập nhật bản mới", f"Tải và cập nhật lên v{info.latest_version} ngay?\n(Toàn bộ rồng bố mẹ, luật rồng và link Discord sẽ được giữ nguyên)", parent=self):
+        if not messagebox.askyesno("Cập nhật bản mới", f"Tải và cập nhật lên v{info.latest_version} ngay?\n(Toàn bộ rồng bố mẹ, luật rồng và Profile sẽ được giữ nguyên)", parent=self):
             return
-        self._save_all_settings(silent=True)
         self.on_stop_all()
+        self._update_in_progress = True
         win = ctk.CTkToplevel(self)
         win.title("Đang cập nhật...")
         win.geometry("380x120")
         win.attributes("-topmost", True)
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
         lbl = ctk.CTkLabel(win, text="Đang tải bản cập nhật...", font=ctk.CTkFont("Segoe UI", 12, "bold"))
         lbl.pack(pady=(18, 8))
         bar = ctk.CTkProgressBar(win, width=320)
         bar.set(0.05)
         bar.pack(pady=6)
 
+        def show_error(error: str) -> None:
+            self._update_in_progress = False
+            win.destroy()
+            messagebox.showerror("Lỗi cập nhật", error, parent=self)
+
         def worker() -> None:
             try:
-                bat = download_and_prepare_update(
-                    info.download_url, BASE_DIR,
+                plan = download_and_prepare_update(
+                    info.download_url, BASE_DIR, expected_sha256=getattr(info, "sha256", ""),
                     progress_cb=lambda r, t: self.after(0, lambda: (bar.set(r), lbl.configure(text=t))),
                 )
-                self.after(0, lambda: launch_updater_and_exit(bat))
+                launch_updater_and_exit(plan)
             except Exception as exc:
-                self.after(0, lambda: (win.destroy(), messagebox.showerror("Lỗi cập nhật", str(exc))))
+                self.after(0, show_error, str(exc))
+                return
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2041,7 +2493,24 @@ class DaoRongStudioV10(ctk.CTk):
 
 
 def show_splash_and_launch() -> None:
+    if "--inspect-adb" in sys.argv:
+        from dataclasses import asdict
+        options = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+        controller = AdbController(BASE_DIR, options.get("adb_path", ""))
+        devices = controller.list_devices(auto_connect_ports=False)
+        if len(devices) != 1:
+            raise SystemExit(2)
+        report = inspect_display(controller, devices[0].serial, TEMPLATES_DIR / "ui")
+        (BASE_DIR / "adb-diagnostic.json").write_text(json.dumps(asdict(report), ensure_ascii=False, indent=2), encoding="utf8")
+        return
     app = DaoRongStudioV10()
+    if "--smoke-test" in sys.argv:
+        app.update()
+        for key in ("dragons", "settings", "dashboard"):
+            app._show_page(key)
+            app.update_idletasks()
+        app.destroy()
+        return
     app.mainloop()
 
 
