@@ -1432,6 +1432,10 @@ class DaoRongBot:
         btn_thr = self._conf("button", 0.76)
         deadline = time.monotonic() + timeout
         result_buttons = ["btn_keep.png", "btn_bless.png", "btn_sell.png"]
+        economy = self.config.get("economy_mode", False) and self.vision.is_adb_mode
+        keep_only = self.config.get("keep_all_results", False)
+        if keep_only:
+            result_buttons = ["btn_keep.png"]
         if getattr(self, "_pending_bless_keep", False):
             result_buttons.append("btn_keep_after_bless.png")
         # Quét đúng dải nút kết quả thay vì quét toàn màn hình -> nhanh gấp ~12 lần!
@@ -1450,7 +1454,7 @@ class DaoRongBot:
             if self._check_bag_full(screen, rect):
                 return BotState.EXIT_BREED_TO_DUST
 
-            if self._pre_identified is None and has_rules and self.name_cache.count > 0:
+            if not keep_only and self._pre_identified is None and has_rules and self.name_cache.count > 0:
                 nc, _, _ = self.vision.crop_roi(screen, rect, name_roi)
                 if PersistentNameCache._has_text_signal(nc):
                     res_key = f"{self._mode_key}_{rect.width}x{rect.height}"
@@ -1487,7 +1491,8 @@ class DaoRongBot:
                     self.on_stats(self.stats)
                 return BotState.CLASSIFY_AND_ACT
 
-            time.sleep(0.035)
+            if not self.input.sleep_interruptible(0.25 if economy else 0.035, self.should_stop):
+                return BotState.OPEN_BREED
 
         self.log("[PHỤC HỒI] Chờ kết quả quá lâu -> Kiểm tra lại nút 'Lai Rồng' hoặc trạng thái bảng.")
         self.stats.recoveries += 1
@@ -1852,16 +1857,18 @@ class DaoRongBot:
             )
             return BotState.WAIT_BREED_RESULT
 
-        self._check_auto_stop_conditions(id_name, id_rarity, id_stars)
+        # A counted result still needs to be stored on the final turn.
+        if action_ok:
+            self._check_auto_stop_conditions(id_name, id_rarity, id_stars)
         if self.is_paused or self.should_stop():
             return BotState.SELECT_PARENTS
 
         self.input.sleep_interruptible(0.12 * self._spd, self.should_stop)
-        if self._check_bag_full():
-            return BotState.EXIT_BREED_TO_DUST
         if keep_succeeded:
             self._keep_retry_count = 0
         elif action == "keep" and not self.should_stop():
+            if self._check_bag_full():
+                return BotState.EXIT_BREED_TO_DUST
             self._keep_retry_count += 1
             if self._keep_retry_count >= 3:
                 self._trigger_alert_and_pause(
@@ -1875,8 +1882,7 @@ class DaoRongBot:
         self._breed_counted_for_cycle = False
         self._pair_stats_recorded_for_cycle = False
         self._drop_recorded_for_cycle = False
-        if self._check_bag_full():
-            return BotState.EXIT_BREED_TO_DUST
+        # SELECT_PARENTS checks the bag on a fresh frame before any input.
         return BotState.SELECT_PARENTS
 
     def _check_auto_stop_conditions(self, id_name: str, id_rarity: str, id_stars: Optional[int]) -> None:

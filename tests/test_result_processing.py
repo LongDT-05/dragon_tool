@@ -26,6 +26,31 @@ class FixtureMatcher(DragonTextMatcher):
 
 
 class ResultProcessingTests(unittest.TestCase):
+    def test_last_turn_waits_for_verified_keep_before_pausing(self):
+        bot = self.make_bot()
+        bot.config.update(keep_all_results=True, auto_stop={"enabled": True, "max_breeds": 1})
+        bot.stats.breeds = 1
+        bot._verify_result_completed = Mock(side_effect=[False, True])
+        self.assertEqual(bot._step_classify_and_act(), BotState.WAIT_BREED_RESULT)
+        bot._check_auto_stop_conditions.assert_not_called()
+        self.assertEqual(bot.stats.kept, 0)
+        self.assertEqual(bot._step_classify_and_act(), BotState.SELECT_PARENTS)
+        bot._check_auto_stop_conditions.assert_called_once()
+        self.assertEqual(bot.stats.kept, 1)
+
+    def test_keep_only_polls_only_keep_button_and_can_stop(self):
+        bot = self.make_bot()
+        bot.config.update(keep_all_results=True, economy_mode=True)
+        bot._set_state = Mock()
+        bot.wait_if_paused = Mock(return_value=True)
+        bot.vision.is_adb_mode = True
+        bot.calibrator = Mock()
+        bot.calibrator.get_roi.return_value = None
+        bot.input.sleep_interruptible.return_value = False
+        self.assertEqual(bot._step_wait_breed_result(), BotState.OPEN_BREED)
+        self.assertEqual([c.args[0].name for c in bot.vision.find_template.call_args_list], ["btn_keep.png"])
+        bot.input.sleep_interruptible.assert_called_once_with(0.25, bot.should_stop)
+
     def make_bot(self):
         bot = DaoRongBot.__new__(DaoRongBot)
         bot.config = {"dragon_text_rules": {}, "save_rare_snapshots": False}

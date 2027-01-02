@@ -380,6 +380,9 @@ class DaoRongStudioV10(ctk.CTk):
                 pass
 
         self.config_data = load_config()
+        if self.config_data.get("economy_mode"):
+            # Set once before launching workers, never during a parallel OpenCV call.
+            cv2.setNumThreads(1)
         self.catalog = load_dragon_catalog(BASE_DIR)
         self.bot: Optional[DaoRongBot] = None
         self.multi_bots: Dict[str, DaoRongBot] = {}
