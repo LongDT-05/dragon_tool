@@ -30,6 +30,8 @@ from parent_cards import (
 from ocr_engine import parse_rule_string
 from smart_ai import TrainingDatasetCollector
 from actions import InputController
+from session_health import limit_reason
+from copy import deepcopy
 from adb_controller import AdbInputUncertain
 from vision import AdbFrameUnavailable
 try:
@@ -73,6 +75,7 @@ class BotState(str, Enum):
 @dataclass
 class BotStats:
     breeds: int = 0
+    requests: int = 0
     kept: int = 0
     sold: int = 0
     blessed: int = 0
@@ -140,7 +143,7 @@ class DaoRongBot:
         self.protect_dust_dir = self.templates_dir / "protect_dust"
         self.protect_dust_dir.mkdir(parents=True, exist_ok=True)
 
-        self.config = config
+        self.config = deepcopy(config)
         self.log = log_callback
         self.on_stats = stats_callback
         self.on_alert = alert_callback
@@ -1234,7 +1237,17 @@ class DaoRongBot:
             self.log(f"[CHỌN RỒNG] Chưa xác minh được rồng {index} ({path.stem}{detail}, khớp cao nhất {best_seen[index]:.2f}).")
         return False
 
+    def _can_request_breed(self) -> bool:
+        reason = limit_reason(self.config, self.stats.started_at, self.stats.requests,
+                              self.stats.breeds, time.monotonic())
+        if reason:
+            self._trigger_alert_and_pause("Giới hạn phiên", reason)
+            return False
+        return not self.should_stop() and not self.is_paused
+
     def _step_select_parents(self) -> BotState:
+        if not self._can_request_breed():
+            return BotState.SELECT_PARENTS
         self._set_state(BotState.SELECT_PARENTS)
         self._breed_counted_for_cycle = False
         self._pair_stats_recorded_for_cycle = False
@@ -1291,6 +1304,10 @@ class DaoRongBot:
             return BotState.SELECT_PARENTS
         if self.should_stop():
             return BotState.OPEN_BREED
+        if not self._can_request_breed():
+            return BotState.SELECT_PARENTS
+        # Reserve before sending. A lost acknowledgement must not buy another turn.
+        self.stats.requests += 1
         self.log_tech(f"[LAI RỒNG] Click 'Lai Rồng' ({res.x}, {res.y}).")
         self.input.click(res.x, res.y, post_delay=0.10, stop_check=self.should_stop)
         if self.should_stop():

@@ -13,3 +13,5 @@ ocr_learned_map.json
 templates/auto_learned/
 templates/parents/
 templates/protect_dust/
+
+adb-diagnostic.json

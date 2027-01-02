@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections import deque
 import json
 import math
+import time
+from session_health import inspect_display
 import tempfile
 import os
 import re
@@ -408,7 +410,9 @@ class DaoRongStudioV10(ctk.CTk):
         self._stat_lbls: Dict[str, ctk.CTkLabel] = {}
         self._active_rule_tab = "bless"
 
+        self._probe_busy = False
         self._build_layout()
+        self._refresh_session_panel()
         self.after(150, self._flush_log)
         self._refresh_all_lists()
         self._show_page("dashboard")
@@ -447,7 +451,7 @@ class DaoRongStudioV10(ctk.CTk):
         brand_box = ctk.CTkFrame(topbar, fg_color="transparent")
         brand_box.pack(side="left", padx=(16, 12))
         ctk.CTkLabel(
-            brand_box, text="ĐẢO RỒNG", font=ctk.CTkFont("Segoe UI", 16, "bold"), text_color=C["accent"]
+            brand_box, text="DaoRong_tool", font=ctk.CTkFont("Segoe UI", 16, "bold"), text_color=C["accent"]
         ).pack(side="left")
         ctk.CTkLabel(
             brand_box, text=f"v{CURRENT_VERSION}", font=ctk.CTkFont("Consolas", 11, "bold"),
@@ -458,12 +462,12 @@ class DaoRongStudioV10(ctk.CTk):
         nav_pill = ctk.CTkFrame(topbar, corner_radius=10, fg_color=C["bg"], border_width=1, border_color=C["border"])
         nav_pill.pack(side="left", padx=8, pady=9)
         for key, label in [
-            ("dashboard", "🎮 Điều Khiển"),
-            ("dragons", "🧠 Luật Rồng"),
-            ("settings", "⚙️ Cài Đặt"),
+            ("dashboard", "Điều khiển"),
+            ("dragons", "Luật rồng"),
+            ("settings", "Cài đặt"),
         ]:
             b = ctk.CTkButton(
-                nav_pill, text=label, width=106, height=30, corner_radius=8,
+                nav_pill, text=label, width=88, height=30, corner_radius=8,
                 fg_color="transparent", hover_color=C["card2"], text_color=C["sub"],
                 font=ctk.CTkFont("Segoe UI", 12, "bold"),
                 command=lambda k=key: self._show_page(k),
@@ -495,11 +499,8 @@ class DaoRongStudioV10(ctk.CTk):
             font=ctk.CTkFont("Segoe UI", 11, "bold"), command=self._run_preflight_ui,
         ).pack(side="right", padx=(6, 0))
 
-        self.lbl_ld_status = ctk.CTkLabel(
-            right_tools, text="● Đang tìm giả lập...", font=ctk.CTkFont("Segoe UI", 11, "bold"),
-            text_color=C["amber"],
-        )
-        self.lbl_ld_status.pack(side="right", padx=(0, 8))
+
+
 
         # 2. THANH THÔNG BÁO CẬP NHẬT (ẨN MẶC ĐỊNH)
         self.update_banner = ctk.CTkFrame(self, corner_radius=0, fg_color="#451A03")
@@ -604,6 +605,22 @@ class DaoRongStudioV10(ctk.CTk):
             lbl.pack(side="left")
             self._stat_lbls[k] = lbl
 
+        health = ctk.CTkFrame(page, corner_radius=12, fg_color=C["card"], border_width=1, border_color=C["border"])
+        health.pack(fill="x", pady=(0, 10))
+        self.lbl_ld_status = ctk.CTkLabel(health, text="● Chờ thiết bị", text_color=C["accent"],
+                                         font=ctk.CTkFont("Segoe UI", 12, "bold"))
+        self.lbl_ld_status.grid(row=0, column=0, sticky="w", padx=14, pady=(6, 0))
+        health.columnconfigure(1, weight=1)
+        self.session_readout = ctk.CTkLabel(health, text="", text_color=C["text"],
+                                            font=ctk.CTkFont("Consolas", 12))
+        self.session_readout.grid(row=0, column=1, sticky="w", padx=8, pady=(6, 0))
+        self.probe_readout = ctk.CTkLabel(health, text="Đo ba khung hình ADB, không chạm vào game",
+                                         text_color=C["sub"], font=ctk.CTkFont("Segoe UI", 12))
+        self.probe_readout.grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 6))
+        self.probe_button = ctk.CTkButton(health, text="Đọc màn hình ADB", width=144, height=34,
+                                          fg_color=C["card2"], text_color=C["accent"], hover_color=C["border"],
+                                          command=self._probe_adb)
+        self.probe_button.grid(row=0, column=2, rowspan=2, padx=12)
         # --- HÀNG 2: CHIA 2 CỘT CÂN ĐỐI (TRÁI 62% CẤU HÌNH CHẠY | PHẢI 38% RỒNG QUÝ) ---
         mid = ctk.CTkFrame(page, fg_color="transparent")
         mid.pack(fill="x", pady=(0, 10))
@@ -2008,7 +2025,7 @@ class DaoRongStudioV10(ctk.CTk):
             return
         if not self._save_all_settings(silent=False):
             return
-        if not self._confirm_memory(len(self._active_bots()) + 1):
+        if self._probe_busy or not self._confirm_memory(len(self._active_bots()) + 1):
             return
         acc_cfg = self._get_device_effective_config(serial)
         if not acc_cfg.get("selected_parent_1") or not acc_cfg.get("selected_parent_2"):
@@ -2042,6 +2059,9 @@ class DaoRongStudioV10(ctk.CTk):
             parent=self, default="no")
 
     def _start_bot(self, restart_from_egg: bool = False) -> None:
+        if self._probe_busy:
+            self.append_log("Hãy đợi kiểm tra ADB hoàn tất.")
+            return
         if not self._save_all_settings(silent=False):
             return
         if self.config_data.get("control_mode", "windows") == "adb":
@@ -2205,6 +2225,10 @@ class DaoRongStudioV10(ctk.CTk):
             if st_lbl is not None and st_lbl.winfo_exists():
                 st_lbl.configure(text=f"Lai: {stats.breeds} | Bụi: {stats.dusted}")
             all_b = list(self.multi_bots.values())
+            if all_b and not any(b.is_running and b.stats.current_state != "Đã dừng" for b in all_b):
+                self.lbl_badge.configure(text="Đã dừng", fg_color=C["card2"], text_color=C["sub"])
+                self.lbl_state.configure(text="Chờ phiên mới")
+                self.btn_play_pause.configure(text="▶  BẮT ĐẦU (Ctrl+Enter)", fg_color=C["green"], text_color="#052E16")
             tot_b = sum(b.stats.breeds for b in all_b)
             tot_r = sum(b.stats.rare_hits + b.stats.epic_hits + b.stats.event_hits for b in all_b)
             self._stat_lbls["breeds"].configure(text=str(tot_b))
@@ -2216,6 +2240,52 @@ class DaoRongStudioV10(ctk.CTk):
             self.lbl_speed_rate.configure(text=f"NHẬT KÝ HOẠT ĐỘNG  •  {sum(b.stats.breeds_per_min for b in all_b):.1f} lượt/phút ({len(all_b)} acc)")
             self._refresh_rare_drops([d for b in all_b for d in b.stats.recent_drops][:30])
         self.after(0, _upd)
+
+    def _refresh_session_panel(self):
+        active = self._active_bots()
+        running = [b for b in active if not b.is_paused]
+        uptime = max((int(time.monotonic() - b.stats.started_at) for b in active if b.stats.started_at), default=0)
+        retries = sum(b.stats.recoveries for b in active)
+        requests = sum(b.stats.requests for b in active)
+        limit = self.var_as_breeds.get() if self.var_as_enabled.get() else "0"
+        if active:
+            caps = [b.config.get("auto_stop", {}) for b in active]
+            limit = str(sum(int(c.get("max_breeds") or 0) for c in caps)) if all(
+                c.get("enabled") and c.get("max_breeds") for c in caps) else "0"
+        quota = f"{requests}/{limit}" if limit and limit != "0" else str(requests)
+        clock = f"{uptime//3600:02}:{uptime//60%60:02}:{uptime%60:02}"
+        self.session_readout.configure(text=f"{clock}   ·   Lệnh lai {quota}   ·   Phục hồi {retries}   ·   Chạy {len(running)}/{len(active)}")
+        if self.multi_bots and active:
+            if not running:
+                self.lbl_badge.configure(text="Tạm dừng", fg_color="#78350F", text_color="#FDE68A")
+                self.btn_play_pause.configure(text="▶  TIẾP TỤC (Ctrl+Enter)", fg_color=C["green"], text_color="#052E16")
+            if len(active) == 1:
+                self.lbl_state.configure(text=active[0].stats.current_state[:34])
+        self.after(1000 if active else 3000, self._refresh_session_panel)
+
+    def _probe_adb(self):
+        if self._probe_busy:
+            return
+        serials = [s for s, v in self.adb_device_vars.items() if v.get()]
+        if self._active_bots() or len(serials) != 1 or self.var_ctrl_mode_vn.get() != "Chạy Ngầm ADB":
+            self.probe_readout.configure(text="Dừng bot và chọn đúng một thiết bị ADB để kiểm tra.", text_color=C["amber"])
+            return
+        self._probe_busy = True
+        self.probe_button.configure(state="disabled", text="Đang đo…")
+        def finish(text, color):
+            self._probe_busy = False
+            self.probe_button.configure(state="normal", text="Đọc màn hình ADB")
+            self.probe_readout.configure(text=text, text_color=C[color])
+            self.append_log("[ĐỌC ADB] " + text)
+        def worker():
+            try:
+                result = inspect_display(self.adb_ctrl, serials[0], TEMPLATES_DIR / "ui")
+                text = f"{result.width}×{result.height}   ·   {result.latency_ms} ms/ảnh   ·   {result.screen}"
+                color = "amber" if result.latency_ms > 500 or result.screen.startswith("Chưa") else "accent"
+            except Exception as error:
+                text, color = str(error)[:84], "red"
+            self.after(0, finish, text, color)
+        threading.Thread(target=worker, daemon=True).start()
 
     def _poll_emulator_status(self) -> None:
         try:
@@ -2374,6 +2444,16 @@ class DaoRongStudioV10(ctk.CTk):
 
 
 def show_splash_and_launch() -> None:
+    if "--inspect-adb" in sys.argv:
+        from dataclasses import asdict
+        options = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+        controller = AdbController(BASE_DIR, options.get("adb_path", ""))
+        devices = controller.list_devices(auto_connect_ports=False)
+        if len(devices) != 1:
+            raise SystemExit(2)
+        report = inspect_display(controller, devices[0].serial, TEMPLATES_DIR / "ui")
+        (BASE_DIR / "adb-diagnostic.json").write_text(json.dumps(asdict(report), ensure_ascii=False, indent=2), encoding="utf8")
+        return
     app = DaoRongStudioV10()
     if "--smoke-test" in sys.argv:
         app.update()

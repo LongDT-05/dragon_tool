@@ -16,7 +16,7 @@ try:
         sys.modules[name] = None
     import vision as vision_module
     from adb_controller import AdbController
-    from bot_engine import BotState, DaoRongBot
+    from bot_engine import BotState, BotStats, DaoRongBot
     from carousel import ParentCarousel
     from parent_cards import parent_star_digits
     from vision import VisionEngine, WindowRect, imread_unicode
@@ -59,6 +59,7 @@ class AdbParentSelectionTest(unittest.TestCase):
             numeric_images[index] = parent_star_digits(tile).copy()
 
         bot = DaoRongBot.__new__(DaoRongBot)
+        bot.stats = BotStats()
         bot._verified_parent_slots = {}
         bot._spd = 1.0
         bot._mode_key = mode

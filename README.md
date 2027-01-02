@@ -2,6 +2,12 @@
 
 Ứng dụng Windows điều khiển giả lập qua ADB hoặc cửa sổ. Xem [hướng dẫn sử dụng](HUONG_DAN_SU_DUNG.md).
 
+## 18.0 Preview
+
+Chọn Chạy Ngầm ADB và đúng một thiết bị khi bot đang dừng. Bấm **Đọc màn hình ADB** để đo độ trễ trung vị của ba ảnh và nhận diện nút trên ảnh cuối. Chế độ này không chạm vào game. Lệnh `DaoRong_tool.exe --inspect-adb` yêu cầu đúng một thiết bị đang kết nối và ghi báo cáo vào `adb-diagnostic.json` cạnh EXE.
+
+Bảng phiên hiển thị thời gian, số lệnh lai, số lần phục hồi và số bot chạy. Giới hạn lượt áp dụng riêng từng bot. Một lệnh được tính ngay trước khi gửi, kể cả khi giả lập mất phản hồi. Nếu hết lượt, kiểm tra kết quả trong game trước khi dừng và tạo phiên mới. Thay đổi cấu hình áp dụng cho phiên kế tiếp.
+
 ## Chạy thử an toàn
 
 1. Giải nén vào thư mục riêng và chọn **Chỉ Auto Lai**.
