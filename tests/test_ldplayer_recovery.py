@@ -29,6 +29,38 @@ class DisplayRecovery(unittest.TestCase):
         b._pre_identified = object()
         b.on_alert = None
 
+    def frozen(self):
+        b = self.bot
+        b._need_restart = b._need_rescan = False
+        b._wd_last_change_ts = b._wd_last_check = -1000
+        b._wd_last_frame = np.random.default_rng(15).integers(0, 255, (90,160,3), dtype=np.uint8)
+        b.vision.watchdog_thumbnail.return_value = b._wd_last_frame
+        b.vision.capture_window.return_value = (b._wd_last_frame, None)
+        b._watchdog_check_and_relaunch = Mock(return_value=False)
+        return b
+
+    def test_thaw_rescans_without_relaunch(self):
+        b = self.frozen()
+        b.vision.capture_window.side_effect = [(b._wd_last_frame, None), (255-b._wd_last_frame, None)]
+        b._check_watchdog(BotState.SELECT_PARENTS)
+        self.assertTrue(b._need_rescan)
+        self.assertEqual(b.stats.recoveries, 1)
+        b._watchdog_check_and_relaunch.assert_not_called()
+
+    def test_persistent_freeze_is_bounded(self):
+        b = self.frozen()
+        b._check_watchdog(BotState.OPEN_BREED)
+        self.assertEqual(b.vision.capture_window.call_count, 3)
+        self.assertTrue(b.is_paused)
+
+    def test_no_relaunch_while_processing(self):
+        b = self.frozen()
+        b._check_watchdog(BotState.WAIT_BREED_RESULT)
+        b.vision.watchdog_thumbnail.assert_not_called()
+        b._check_watchdog(BotState.CLASSIFY_AND_ACT)
+        self.assertTrue(b.is_paused)
+        b._watchdog_check_and_relaunch.assert_not_called()
+
     def test_transient_loss_discards_click_coordinates_and_rescans(self):
         self.bot.vision.capture_window.side_effect = [AdbFrameUnavailable(), object()]
         self.bot._recover_display(BotState.WAIT_BREED_RESULT)
@@ -63,6 +95,34 @@ class DisplayRecovery(unittest.TestCase):
 
 
 class AdbTransport(unittest.TestCase):
+    @patch("vision.mss", None)
+    def test_eco_sample_is_used_only_for_liveness(self):
+        adb = Mock()
+        adb.capture_screen.return_value = np.zeros((720,1280,3), np.uint8)
+        v = VisionEngine(adb=adb, adb_serial="test")
+        v.economy_mode = True
+        with patch("vision.time.monotonic", return_value=12) as now:
+            v.capture_window()
+            self.assertEqual(v.watchdog_thumbnail().shape, (90,160,3))
+            self.assertEqual(adb.capture_screen.call_count, 1)
+            v.capture_window()
+            now.return_value = 15
+            v.watchdog_thumbnail()
+            self.assertEqual(adb.capture_screen.call_count, 3)
+
+    @patch("vision.mss", None)
+    def test_eco_retained_pixel_budget(self):
+        v = VisionEngine()
+        v.economy_mode = True
+        for i in range(10):
+            image = np.zeros((720,1280,3), np.uint8)
+            v._cache_image(v._template_cache, i, (0, image))
+            v._cache_scaled(i, image)
+        self.assertEqual(list(v._template_cache), [7,8,9])
+        self.assertEqual(list(v._scaled_cache), [7,8,9])
+        v.clear_cache()
+        self.assertFalse(v._scaled_cache or v._template_cache)
+
     def test_missing_ack_does_not_send_a_second_tap(self):
         adb = AdbController()
         adb.find_adb_executable = Mock(return_value="adb.exe")

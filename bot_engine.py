@@ -1491,11 +1491,31 @@ class DaoRongBot:
         has_rules = any(bool(text_rules.get(k)) for k in ("bless", "keep", "sell"))
 
         wait_started = time.monotonic()
+        outages = 0
+        backoff = (1, 2, 4, 8, 12)
         while time.monotonic() < deadline:
             if not self.wait_if_paused():
                 return BotState.OPEN_BREED
 
-            screen, rect = self.vision.capture_window()
+            # Stay in the pending transaction even if ADB briefly disappears.
+            # A generic rescan could interpret a stale parent board as a new turn.
+            try:
+                screen, rect = self.vision.capture_window()
+            except AdbFrameUnavailable:
+                if outages >= len(backoff) or self.is_paused or self.should_stop():
+                    break
+                delay = min(backoff[outages], deadline - time.monotonic())
+                if delay <= 0:
+                    break
+                outages += 1
+                self.log(f"[ADB] Mất hình khi đợi kết quả. Đọc lại sau {delay:g}s, không gửi lại lệnh lai.")
+                if not self.input.sleep_interruptible(delay, self.should_stop):
+                    return BotState.WAIT_BREED_RESULT
+                continue
+            if outages:
+                outages = 0
+                self.stats.recoveries += 1
+                self.log("[ADB] Đã có hình, tiếp tục chờ kết quả lượt hiện tại.")
             if self._check_bag_full(screen, rect):
                 return BotState.EXIT_BREED_TO_DUST
 
@@ -2699,7 +2719,11 @@ class DaoRongBot:
             self._wd_last_change_ts = time.monotonic()
             self._next_break_ts = time.monotonic() + interval_min * 60.0 * random.uniform(0.88, 1.15)
 
-    def _check_watchdog(self) -> None:
+    def _check_watchdog(self, state: BotState) -> None:
+        # Result polling owns its deadline and ADB recovery. Never divert an
+        # outstanding request into a generic screen rescan on capture failure.
+        if state == BotState.WAIT_BREED_RESULT:
+            return
         wd_sec = float(self.config.get("watchdog_seconds", 180) or 0)
         if wd_sec <= 0:
             return
@@ -2710,13 +2734,29 @@ class DaoRongBot:
         if self.should_stop() or self.is_paused:
             return
         try:
-            scr, _ = self.vision.capture_window()
-            small = cv2.resize(scr, (160, 90))
+            small = self.vision.watchdog_thumbnail()
             if self._wd_last_frame is None or compute_frame_similarity(self._wd_last_frame, small) < 0.996:
                 self._wd_last_frame = small
                 self._wd_last_change_ts = now
             elif now - self._wd_last_change_ts >= wd_sec:
                 self._wd_last_change_ts = now
+                if state not in (BotState.OPEN_BREED, BotState.SELECT_PARENTS) or self._pending_dust is not None:
+                    self._trigger_alert_and_pause("Màn hình đứng khi xử lý rồng", "Kiểm tra game trước khi tiếp tục.")
+                    return
+                if self.vision.is_adb_mode:
+                    self.log("[WATCHDOG] Kiểm tra lại hình trực tiếp trước khi phục hồi.")
+                    for delay in (2, 4, 8):
+                        if self._stop_event.wait(delay) or self.is_paused or self._need_restart or self._need_rescan:
+                            return
+                        frame, _ = self.vision.capture_window()
+                        fresh = cv2.resize(frame, (160, 90))
+                        if compute_frame_similarity(small, fresh) < 0.996:
+                            self._wd_last_frame = fresh
+                            self._wd_last_change_ts = time.monotonic()
+                            self._need_rescan = True
+                            self.stats.recoveries += 1
+                            self.log("[WATCHDOG] Hình đã thay đổi. Quét lại trước khi tiếp tục.")
+                            return
                 if self._watchdog_check_and_relaunch():
                     self._need_rescan = True
                     return
@@ -2821,7 +2861,7 @@ class DaoRongBot:
                         continue
 
                     state = handlers[state]()
-                    self._check_watchdog()
+                    self._check_watchdog(state)
                     self._check_human_break()
                     self.input.sleep_interruptible(idle, self.should_stop)
                 except AdbFrameUnavailable:

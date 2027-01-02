@@ -12,7 +12,7 @@ if sys.platform != "win32":
 
 from bot_engine import BotState, BotStats, DaoRongBot
 from ocr_engine import DragonTextMatcher
-from vision import MatchResult, WindowRect
+from vision import AdbFrameUnavailable, MatchResult, WindowRect
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,8 +26,11 @@ class FixtureMatcher(DragonTextMatcher):
 
 
 class ResultProcessingTests(unittest.TestCase):
-    def run_slow_wait(self, result_at=None):
+    def run_slow_wait(self, result_at=None, failures=0):
         bot = self.make_bot()
+        if failures:
+            bot.vision.capture_window.side_effect = (
+                [AdbFrameUnavailable()] * failures + [bot._cached_result_frame])
         bot.config.update(keep_all_results=True, economy_mode=True)
         bot._set_state = Mock()
         bot.wait_if_paused = Mock(return_value=True)
@@ -50,6 +53,19 @@ class ResultProcessingTests(unittest.TestCase):
         with patch("bot_engine.time.monotonic", side_effect=lambda: elapsed):
             state = bot._step_wait_breed_result()
         return bot, state, elapsed
+
+    def test_adb_loss_keeps_the_same_pending_request(self):
+        bot, state, elapsed = self.run_slow_wait(3, failures=2)
+        self.assertEqual((state, elapsed), (BotState.CLASSIFY_AND_ACT, 3))
+        self.assertEqual((bot.stats.requests, bot.stats.breeds), (1, 1))
+        self.assertEqual(bot.stats.recoveries, 1)
+        bot.input.click.assert_not_called()
+
+    def test_persistent_loss_pauses_without_opening_a_new_turn(self):
+        bot, state, elapsed = self.run_slow_wait(failures=6)
+        self.assertEqual((state, elapsed), (BotState.WAIT_BREED_RESULT, 27))
+        bot._trigger_alert_and_pause.assert_called_once()
+        bot.input.click.assert_not_called()
 
     def test_late_keep_is_detected_during_backoff(self):
         bot, state, elapsed = self.run_slow_wait(42.2)

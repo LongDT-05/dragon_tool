@@ -9,6 +9,7 @@ Nâng cấp v3.0:
 
 from __future__ import annotations
 from typing import Iterator
+from collections import OrderedDict
 
 import ctypes
 import sys
@@ -168,8 +169,9 @@ class VisionEngine:
         self.adb_serial = adb_serial
         self.dragon_capture_source = dragon_capture_source
         self.parent_template_meta = dict(parent_template_meta or {})
-        self._template_cache: Dict[str, Tuple[float, np.ndarray]] = {}
-        self._scaled_cache: Dict[Tuple[str, int, int], np.ndarray] = {}
+        self._template_cache = OrderedDict()
+        self._scaled_cache = OrderedDict()
+        self._watch_sample = None
         self._confirmed_scales: Dict[Tuple[str, int, int], float] = {}
         self._capture_local = threading.local()
         self.economy_mode = False
@@ -212,6 +214,7 @@ class VisionEngine:
         self._template_cache.clear()
         self._scaled_cache.clear()
         self._confirmed_scales.clear()
+        self._watch_sample = None
 
     def get_virtual_screen(self) -> WindowRect:
         """Lấy khung toàn bộ các màn hình đang kết nối (hỗ trợ 2–3 màn hình & tọa độ âm)."""
@@ -274,6 +277,10 @@ class VisionEngine:
             if bgr is None:
                 raise AdbFrameUnavailable(f"Không chụp được màn hình từ ADB ({self.adb_serial}). Kiểm tra giả lập đã bật Gỡ lỗi ADB chưa.")
             h, w = bgr.shape[:2]
+            if self.economy_mode:
+                now = time.monotonic()
+                if self._watch_sample is None or now - self._watch_sample[0] >= 2:
+                    self._watch_sample = (now, cv2.resize(bgr, (160, 90)))
             return bgr, WindowRect(
                 left=0,
                 top=0,
@@ -311,11 +318,28 @@ class VisionEngine:
             return screen_bgr[y1:y2, x1:x2], ox + x1, oy + y1
         return screen_bgr, ox, oy
 
+    def watchdog_thumbnail(self):
+        # Only for liveness checks. Never use a sampled frame for input.
+        sample = self._watch_sample
+        if self.economy_mode and self.is_adb_mode and sample is not None and time.monotonic() - sample[0] < 2:
+            return sample[1]
+        return cv2.resize(self.capture_window()[0], (160, 90))
+
+    def _cache_image(self, cache, key, value):
+        # Each cache has its own pixel budget. Only count on insertion.
+        limit = (8 if self.economy_mode else 24) * 1024**2
+        def size(entry):
+            return (entry[1] if isinstance(entry, tuple) else entry).nbytes
+        cache.pop(key, None)
+        if size(value) > limit:
+            return
+        total = sum(map(size, cache.values())) + size(value)
+        while cache and (len(cache) >= 256 or total > limit):
+            total -= size(cache.popitem(last=False)[1])
+        cache[key] = value
+
     def _cache_scaled(self, key, image):
-        # Bound retained variants when a window is resized repeatedly.
-        if key not in self._scaled_cache and len(self._scaled_cache) >= 256:
-            self._scaled_cache.pop(next(iter(self._scaled_cache)))
-        self._scaled_cache[key] = image
+        self._cache_image(self._scaled_cache, key, image)
 
     def _resolve_template_ref(self, p: Path) -> Tuple[int, int, str]:
         """Trả về (ref_w, ref_h, source) cho từng mẫu (ưu tiên metadata riêng của từng ảnh bố mẹ)."""
@@ -337,11 +361,12 @@ class VisionEngine:
         cached = self._template_cache.get(key)
         if cached is not None and cached[0] == mtime:
             base_img = cached[1]
+            self._template_cache.move_to_end(key)
         else:
             base_img = imread_unicode(p)
             if base_img is None:
                 return None
-            self._template_cache[key] = (mtime, base_img)
+            self._cache_image(self._template_cache, key, (mtime, base_img))
             # Xóa cache scaled cũ của file này
             for sk in [k for k in self._scaled_cache if k[0] == key]:
                 del self._scaled_cache[sk]
@@ -367,6 +392,8 @@ class VisionEngine:
                 nh = max(6, int(round(bh * sy)))
                 skey = (key, nw, nh)
                 scaled = self._scaled_cache.get(skey)
+                if scaled is not None:
+                    self._scaled_cache.move_to_end(skey)
                 if scaled is None:
                     interp = cv2.INTER_AREA if (sx < 1.0 or sy < 1.0) else cv2.INTER_CUBIC
                     scaled = cv2.resize(base_img, (nw, nh), interpolation=interp)
@@ -474,6 +501,8 @@ class VisionEngine:
                 continue
             scaled_key = (file_key, nw, nh)
             candidate = self._scaled_cache.get(scaled_key)
+            if candidate is not None:
+                self._scaled_cache.move_to_end(scaled_key)
             if candidate is None:
                 interp = cv2.INTER_AREA if candidate_scale < 1.0 else cv2.INTER_CUBIC
                 candidate = cv2.resize(base_img, size, interpolation=interp)
@@ -521,6 +550,8 @@ class VisionEngine:
             if compare_scales and best.found and best.score >= 1.0:
                 break
         if best.found and best_scale is not None:
+            if len(self._confirmed_scales) >= 512:
+                self._confirmed_scales.pop(next(iter(self._confirmed_scales)))
             self._confirmed_scales[(str(path.resolve()), rect.width, rect.height)] = best_scale
         return best
 
