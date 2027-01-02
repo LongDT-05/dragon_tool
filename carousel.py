@@ -59,6 +59,27 @@ class ParentCarousel:
         """Check if an observed page still shares a full card at any lattice phase."""
         return self.width - abs(shift) >= 2 * self.pitch
 
+    def first_card_obscured(self, frame: np.ndarray) -> bool:
+        """The temporary play-time warning covers the first dragon on LDPlayer."""
+        left, top, _, bottom = self.viewport
+        region = frame[top + (bottom-top)//4:bottom - (bottom-top)//6,
+                       left:left + 3*self.pitch//4]
+        if not region.size:
+            return False
+        gray = np.ptp(region, axis=2) < 18
+        return gray.mean() > .78 and (gray & (region.min(axis=2) > 190)).mean() > .02
+
+    def fixed_stars(self, before: np.ndarray, after: np.ndarray) -> bool:
+        """Compare several yellow header icons independently of animated bodies."""
+        left, top, right, bottom = self.viewport
+        def mask(frame):
+            band = frame[top:top+(bottom-top)//4, left:right]
+            return cv2.inRange(band, (0, 165, 205), (105, 255, 255))
+        a, b = mask(before), mask(after)
+        xs = np.flatnonzero(a.any(axis=0))
+        return (len(xs) > self.pitch//4 and xs[-1]-xs[0] > self.pitch
+                and cv2.countNonZero(cv2.absdiff(a,b)) <= .04*cv2.countNonZero(a))
+
     def measure_shift(self, before: np.ndarray, after: np.ndarray) -> int | None:
         """Estimate horizontal motion from distinctive, shared patches of the row."""
         left, top, right, bottom = self.viewport

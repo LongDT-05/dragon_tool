@@ -1064,6 +1064,18 @@ class DaoRongBot:
         def select_in_frame() -> Optional[list[ParentCard]]:
             nonlocal frame
             while remaining and not self.should_stop():
+                if is_adb and carousel.first_card_obscured(frame):
+                    self.log("[THANH RỒNG] Đợi thông báo che thẻ đầu biến mất.")
+                    for _ in range(16):
+                        if self.is_paused or not self.input.sleep_interruptible(.65, self.should_stop):
+                            return None
+                        frame, current_rect = self.vision.capture_window()
+                        if current_rect != rect or self.should_stop() or self.is_paused:
+                            return None
+                        if not carousel.first_card_obscured(frame):
+                            break
+                    else:
+                        return None
                 cards = find_parent_cards(frame, carousel.viewport, carousel.pitch)
                 ranked = {idx: [] for idx in remaining}
                 for card in cards:
@@ -1169,6 +1181,7 @@ class DaoRongBot:
             if not self.input.sleep_interruptible(settle, self.should_stop):
                 return False, None
             previous = None
+            stable_headers = 0
             for attempt in range(5):
                 next_frame, current_rect = self.vision.capture_window()
                 if current_rect != rect or self.should_stop():
@@ -1177,10 +1190,16 @@ class DaoRongBot:
                 moved = compute_frame_diff(before[row], next_frame[row]) > 1.2
                 # Animated dragons can change between slow ADB captures even
                 # when the cards have stopped. Require stationary anchors.
-                settled = previous is not None and (
-                    compute_frame_diff(previous[row], next_frame[row]) < 1.2
-                    or carousel.measure_shift(previous, next_frame) == 0
-                )
+                settled = False
+                if previous is not None:
+                    settled = compute_frame_diff(previous[row], next_frame[row]) < 1.2
+                    if not settled:
+                        shift = carousel.measure_shift(previous, next_frame)
+                        if shift is None and is_adb and carousel.fixed_stars(previous, next_frame):
+                            stable_headers += 1
+                        else:
+                            stable_headers = 0
+                        settled = shift == 0 or stable_headers >= 2
                 if settled and (attempt >= 2 or (moved and carousel.measure_shift(before, next_frame) != 0)):
                     frame = next_frame
                     return True, carousel.measure_shift(before, frame)
@@ -1188,6 +1207,7 @@ class DaoRongBot:
                 if attempt == 4 or not self.input.sleep_interruptible(0.10, self.should_stop):
                     break
             self.log("[THANH RỒNG] Chưa có ảnh ổn định sau khi vuốt.")
+            self._retry_unstable_pair = bool(is_adb)
             return False, None
 
         def scan_with_nudge(*, require_geometry: bool = False) -> bool:

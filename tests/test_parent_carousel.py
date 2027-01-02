@@ -7,6 +7,20 @@ from carousel import CarouselEdgeTracker, ParentCarousel
 
 
 class ParentCarouselTest(unittest.TestCase):
+    def test_warning_and_stationary_stars(self):
+        frame = np.full((720,1280,3), (60,90,20), np.uint8)
+        self.assertFalse(self.row.first_card_obscured(frame))
+        self.assertFalse(self.row.fixed_stars(frame, frame))
+        frame[499:576,200:350] = 45
+        frame[520:525,220:330] = 255
+        self.assertTrue(self.row.first_card_obscured(frame))
+        for x in (345,457,569):
+            cv2.circle(frame, (x,488), 8, (0,220,250), -1)
+        animated = frame.copy()
+        animated[510:560] = 110
+        self.assertTrue(self.row.fixed_stars(frame, animated))
+        self.assertFalse(self.row.fixed_stars(frame, np.roll(animated, 2, axis=1)))
+
     def setUp(self):
         self.row = ParentCarousel((253, 475, 699, 588), pitch=112)
         left, top, right, bottom = self.row.viewport
