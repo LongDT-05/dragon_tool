@@ -1061,21 +1061,26 @@ class DaoRongBot:
 
         best_seen = {1: 0.0, 2: 0.0}
 
+        def unobscured(image):
+            if not is_adb or not carousel.first_card_obscured(image):
+                return image
+            self.log("[THANH RỒNG] Đợi thông báo che thẻ đầu biến mất.")
+            for _ in range(16):
+                if self.is_paused or not self.input.sleep_interruptible(.65, self.should_stop):
+                    return None
+                image, current_rect = self.vision.capture_window()
+                if current_rect != rect or self.should_stop() or self.is_paused:
+                    return None
+                if not carousel.first_card_obscured(image):
+                    return image
+            return None
+
         def select_in_frame() -> Optional[list[ParentCard]]:
             nonlocal frame
             while remaining and not self.should_stop():
-                if is_adb and carousel.first_card_obscured(frame):
-                    self.log("[THANH RỒNG] Đợi thông báo che thẻ đầu biến mất.")
-                    for _ in range(16):
-                        if self.is_paused or not self.input.sleep_interruptible(.65, self.should_stop):
-                            return None
-                        frame, current_rect = self.vision.capture_window()
-                        if current_rect != rect or self.should_stop() or self.is_paused:
-                            return None
-                        if not carousel.first_card_obscured(frame):
-                            break
-                    else:
-                        return None
+                frame = unobscured(frame)
+                if frame is None:
+                    return None
                 cards = find_parent_cards(frame, carousel.viewport, carousel.pitch)
                 ranked = {idx: [] for idx in remaining}
                 for card in cards:
@@ -1138,6 +1143,9 @@ class DaoRongBot:
                     after, after_rect = self.vision.capture_window()
                     if after_rect != rect:
                         return None
+                    after = unobscured(after)
+                    if after is None:
+                        return None
                     empty_after = self._count_empty_parent_slots(after, rect)
                     filled = [slot for slot, (was_empty, is_empty) in enumerate(zip(empty_before, empty_after), 1)
                               if was_empty and not is_empty]
@@ -1164,8 +1172,10 @@ class DaoRongBot:
                         reason = "Thẻ nguồn chưa trống đúng vị trí"
                     confirmed_slot = verified_now
                     if attempt + 1 == attempts or not self.input.sleep_interruptible(0.10, self.should_stop):
-                        self._retry_unstable_pair = bool(is_adb and verified_now is not None
-                                                         and self._verified_parent_slots)
+                        missed = (attempt + 1 == attempts and empty_after == empty_before == (True, True)
+                                  and not parent_tile_was_emptied(before, card.crop(after)))
+                        self._retry_unstable_pair = bool(is_adb and (missed or (
+                            verified_now is not None and self._verified_parent_slots)))
                         self.log(f"[CHỌN RỒNG] Rồng {index}: {reason}. Dừng kiểm chứng.")
                         return None
             return [] if not remaining else None

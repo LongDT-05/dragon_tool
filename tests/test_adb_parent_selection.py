@@ -37,7 +37,7 @@ class AdbParentSelectionTest(unittest.TestCase):
         self.assertFalse(DaoRongBot._same_parent_sprite(sample, np.roll(sample, 2, axis=1)))
         self.assertFalse(DaoRongBot._same_parent_sprite(sample, sample[:, :, ::-1]))
 
-    def _exercise_selection(self, mode, *, wrong_tap=False, change_upper=False, stars=(23, 24), review=False):
+    def _exercise_selection(self, mode, *, wrong_tap=False, change_upper=False, stars=(23, 24), review=False, warning=False):
         rect = WindowRect(0 if mode == "adb" else 321, 0 if mode == "adb" else 197, 1280, 720)
         viewport = (253, 475, 700, 588)
         pitch = 112
@@ -128,6 +128,11 @@ class AdbParentSelectionTest(unittest.TestCase):
             if wrong_tap and len(selected) == 1:
                 index = 2
             selected.append(index)
+            if warning and len(selected) == 1:
+                covered = frame()
+                covered[499:576,200:350] = 45
+                covered[520:525,220:330] = 255
+                stale.extend([covered] * 10)
 
         def drag(x1, y1, x2, y2, **kwargs):
             nonlocal shift
@@ -168,6 +173,12 @@ class AdbParentSelectionTest(unittest.TestCase):
                 bot.stop = Mock()
             state = bot._step_select_parents()
         return state, selected, taps, gestures, bot
+
+    def test_warning_after_tap_does_not_repeat_selection(self):
+        state, selected, taps, _, bot = self._exercise_selection("adb", warning=True)
+        self.assertEqual(state, BotState.WAIT_BREED_RESULT, bot.log.call_args_list)
+        self.assertEqual(selected, [1, 0])
+        self.assertEqual(len(taps), 3)
 
     def test_review_stops_after_parents_without_spending(self):
         _, selected, taps, _, bot = self._exercise_selection("adb", review=True)
