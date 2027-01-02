@@ -1490,6 +1490,7 @@ class DaoRongBot:
         text_rules = self.config.get("dragon_text_rules", {})
         has_rules = any(bool(text_rules.get(k)) for k in ("bless", "keep", "sell"))
 
+        wait_started = time.monotonic()
         while time.monotonic() < deadline:
             if not self.wait_if_paused():
                 return BotState.OPEN_BREED
@@ -1535,13 +1536,29 @@ class DaoRongBot:
                     self.on_stats(self.stats)
                 return BotState.CLASSIFY_AND_ACT
 
-            if not self.input.sleep_interruptible(0.25 if economy else 0.035, self.should_stop):
+            # Reduce ADB captures during long waits without skipping safety checks.
+            now = time.monotonic()
+            delay = 0.035
+            if economy:
+                elapsed = now - wait_started
+                delay = 0.25 if elapsed < 4 else (0.5 if elapsed < 10 else 1.0)
+            if now >= deadline:
+                break
+            if not self.input.sleep_interruptible(min(delay, deadline - now), self.should_stop):
                 return BotState.OPEN_BREED
 
-        self.log("[PHỤC HỒI] Chờ kết quả quá lâu -> Kiểm tra lại nút 'Lai Rồng' hoặc trạng thái bảng.")
+        if self.should_stop():
+            return BotState.OPEN_BREED
+        # A slow server may still return the previous result. Never issue a
+        # second breed request automatically when its outcome is unknown.
         self.stats.recoveries += 1
         self.on_stats(self.stats)
-        return BotState.OPEN_BREED
+        self._need_rescan = True
+        self._trigger_alert_and_pause(
+            "Chưa xác nhận kết quả lai",
+            "Kiểm tra mạng và màn hình game. Nhấn Tiếp tục để quét lại trước khi thao tác.",
+        )
+        return BotState.WAIT_BREED_RESULT
 
     def _click_result_button(self, filename: str, **options: Any) -> bool:
         coords = self._cached_result_btns.pop(filename, None)

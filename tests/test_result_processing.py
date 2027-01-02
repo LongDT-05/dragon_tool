@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -26,6 +26,49 @@ class FixtureMatcher(DragonTextMatcher):
 
 
 class ResultProcessingTests(unittest.TestCase):
+    def run_slow_wait(self, result_at=None):
+        bot = self.make_bot()
+        bot.config.update(keep_all_results=True, economy_mode=True)
+        bot._set_state = Mock()
+        bot.wait_if_paused = Mock(return_value=True)
+        bot.vision.is_adb_mode = True
+        bot.calibrator = Mock()
+        bot.calibrator.get_roi.return_value = None
+        bot.stats.requests = 1
+        bot._breed_counted_for_cycle = False
+        elapsed = 0.0
+        if result_at is not None:
+            bot.vision.find_template.side_effect = lambda path, **kw: MatchResult(
+                found=elapsed >= result_at and path.name == "btn_keep.png", x=400, y=450)
+
+        def advance(delay, stop):
+            nonlocal elapsed
+            elapsed += delay
+            return True
+
+        bot.input.sleep_interruptible.side_effect = advance
+        with patch("bot_engine.time.monotonic", side_effect=lambda: elapsed):
+            state = bot._step_wait_breed_result()
+        return bot, state, elapsed
+
+    def test_late_keep_is_detected_during_backoff(self):
+        bot, state, elapsed = self.run_slow_wait(42.2)
+        self.assertEqual(state, BotState.CLASSIFY_AND_ACT)
+        self.assertEqual(elapsed, 43)
+        self.assertEqual(bot.stats.breeds, 1)
+        self.assertEqual(bot._cached_result_btns, {"btn_keep.png": (400, 450)})
+        bot._trigger_alert_and_pause.assert_not_called()
+
+    def test_slow_adb_result_reduces_captures_and_pauses_without_replay(self):
+        bot, state, elapsed = self.run_slow_wait()
+        self.assertEqual(state, BotState.WAIT_BREED_RESULT)
+        self.assertEqual(elapsed, 45)
+        self.assertEqual(bot.vision.capture_window.call_count, 63)
+        self.assertTrue(bot._need_rescan)
+        bot._trigger_alert_and_pause.assert_called_once()
+        bot.input.click.assert_not_called()
+        self.assertEqual(bot.stats.requests, 1)
+
     def test_last_turn_waits_for_verified_keep_before_pausing(self):
         bot = self.make_bot()
         bot.config.update(keep_all_results=True, auto_stop={"enabled": True, "max_breeds": 1})
