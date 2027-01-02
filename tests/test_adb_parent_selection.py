@@ -29,6 +29,14 @@ finally:
 
 
 class AdbParentSelectionTest(unittest.TestCase):
+    def test_idle_motion_is_vertical_and_bounded(self):
+        sample = np.random.default_rng(7).integers(0, 255, (64, 48, 3), dtype=np.uint8)
+        for dy in (-2, -1, 0, 1, 2):
+            self.assertTrue(DaoRongBot._same_parent_sprite(sample, np.roll(sample, dy, axis=0)))
+        self.assertFalse(DaoRongBot._same_parent_sprite(sample, np.roll(sample, 3, axis=0)))
+        self.assertFalse(DaoRongBot._same_parent_sprite(sample, np.roll(sample, 2, axis=1)))
+        self.assertFalse(DaoRongBot._same_parent_sprite(sample, sample[:, :, ::-1]))
+
     def _exercise_selection(self, mode, *, wrong_tap=False, change_upper=False, stars=(23, 24), review=False):
         rect = WindowRect(0 if mode == "adb" else 321, 0 if mode == "adb" else 197, 1280, 720)
         viewport = (253, 475, 700, 588)

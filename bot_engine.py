@@ -979,15 +979,29 @@ class DaoRongBot:
             return None
         return ParentCarousel(viewport, round((right - left) / 4))
 
-    def _parent_slot_matches(self, screen: np.ndarray, slot: int, previous: np.ndarray) -> bool:
+    def _parent_slot_matches(self, screen: np.ndarray, slot: int, previous) -> bool:
         if isinstance(previous, tuple):
             return any(self._parent_slot_matches(screen, slot, sample) for sample in previous)
         current = self._parent_slot_shape(self._slot_crop_upper(screen, slot, self.vision.is_adb_mode))
-        if current is None or compute_frame_similarity(previous, current) < 0.83:
+        if current is None:
             return False
-        sprite = (previous.max(axis=2) >= 105) | (current.max(axis=2) >= 105)
-        difference = cv2.absdiff(previous, current)
-        return float(difference[sprite].mean() if sprite.any() else difference.mean()) <= 18.0
+        return self._same_parent_sprite(previous, current)
+
+    @staticmethod
+    def _same_parent_sprite(previous, current):
+        # Account for idle bobbing, never shift sideways to another slot.
+        if previous.shape != current.shape or previous.shape[0] < 8:
+            return False
+        for dy in (0, 1, -1, 2, -2):
+            start, end = max(0, -dy), len(previous) - max(0, dy)
+            a, b = previous[start:end], current[start + dy:end + dy]
+            if compute_frame_similarity(a, b) < (0.90 if dy else 0.83):
+                continue
+            sprite = (a.max(axis=2) >= 105) | (b.max(axis=2) >= 105)
+            difference = cv2.absdiff(a, b)
+            if float(difference[sprite].mean() if sprite.any() else difference.mean()) <= 18.0:
+                return True
+        return False
 
     def _selected_pair_still_present(self, screen: np.ndarray, rect: WindowRect) -> bool:
         return (
